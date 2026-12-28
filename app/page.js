@@ -17,7 +17,7 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogTrigger, Dialog
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { toast } from 'sonner';
 import { Sheet, SheetContent, SheetTrigger } from '@/components/ui/sheet';
-import { Building2, Sparkles, FileText, Camera, Wrench, ShieldCheck, LogOut, Plus, Loader2, ArrowRight, CheckCircle2, AlertTriangle, ScanSearch, Home, ChevronLeft, Upload, Send, Trash2, Calendar, Mail, TrendingUp, Bot, MessageSquare, Menu, X, Copy } from 'lucide-react';
+import { Building2, Sparkles, FileText, Camera, Wrench, ShieldCheck, LogOut, Plus, Loader2, ArrowRight, CheckCircle2, AlertTriangle, ScanSearch, Home, ChevronLeft, Upload, Send, Trash2, Calendar, Mail, TrendingUp, Bot, MessageSquare, Menu, X, Copy, Bell } from 'lucide-react';
 import { t, detectLocale, saveLocale, formatCurrency } from '@/lib/i18n';
 import { useLocaleState, ThemeToggle, SettingsDialog, AIRentEstimator, AICoPilot, AIDisputeBuilder, PrintInventoryButton } from '@/lib/features';
 import { getPromotionConfig } from '@/lib/promotion';
@@ -1209,6 +1209,91 @@ function TenancyDialog({ propertyId, onCreated }) {
   );
 }
 
+function RemovePropertyDialog({ properties, onRemoved }) {
+  const router = useRouter();
+  const [open, setOpen] = useState(false);
+  const [selectedId, setSelectedId] = useState('');
+  const [confirmed, setConfirmed] = useState(false);
+  const [blockers, setBlockers] = useState(null);
+  const [loading, setLoading] = useState(false);
+
+  const selected = properties.find((property) => property.id === selectedId);
+
+  async function removeProperty() {
+    if (!selectedId || !confirmed) return;
+    setLoading(true);
+    try {
+      await api(`properties/${selectedId}`, { method: 'DELETE' });
+      toast.success('Property archived safely');
+      setOpen(false); setSelectedId(''); setConfirmed(false); setBlockers(null); onRemoved();
+    } catch (error) {
+      try {
+        const body = JSON.parse(error.message);
+        setBlockers(body.blockers || null);
+      } catch {
+        if (/active tenancies|occupants|room assignments/i.test(error.message)) {
+          setBlockers({ protection: error.message });
+        }
+      }
+      toast.error(error.message);
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  return (
+    <Dialog open={open} onOpenChange={(value) => { setOpen(value); if (!value) { setConfirmed(false); setBlockers(null); } }}>
+      <DialogTrigger asChild><Button variant="destructive" size="sm" type="button"><Trash2 className="h-4 w-4 mr-1"/>Remove Property</Button></DialogTrigger>
+      <DialogContent>
+        <DialogHeader><DialogTitle>Remove property</DialogTitle></DialogHeader>
+        <div className="space-y-4">
+          <div>
+            <Label>Select property</Label>
+            <Select value={selectedId} onValueChange={(value) => { setSelectedId(value); setConfirmed(false); setBlockers(null); }}>
+              <SelectTrigger><SelectValue placeholder="Choose a property"/></SelectTrigger>
+              <SelectContent>{properties.map((property) => <SelectItem key={property.id} value={property.id}>{property.name || property.address_line1}{property.building_id ? ' · Building flat/unit' : ' · Standalone property'}</SelectItem>)}</SelectContent>
+            </Select>
+          </div>
+          {selected && (
+            <div className="rounded-lg border p-3 text-sm space-y-2">
+              <div className="font-semibold">{selected.name || selected.address_line1}</div>
+              <div className="text-slate-600">{[selected.address_line1, selected.city, selected.postcode].filter(Boolean).join(', ')}</div>
+              <p className="text-xs text-slate-500">This archives the property from active lists. Historical tenancy, document and evidence records are preserved. Active tenancies, occupants or room assignments must be resolved first.</p>
+              <label className="flex items-start gap-2 text-sm">
+                <input type="checkbox" checked={confirmed} onChange={(event) => setConfirmed(event.target.checked)} />
+                <span>I understand this will archive <strong>{selected.name || selected.address_line1}</strong>.</span>
+              </label>
+            </div>
+          )}
+          {blockers && <div className="rounded-lg border border-amber-300 bg-amber-50 p-3 text-xs text-amber-900"><strong>Removal blocked.</strong><pre className="mt-2 whitespace-pre-wrap font-sans">{typeof blockers === 'string' ? blockers : JSON.stringify(blockers, null, 2)}</pre></div>}
+        </div>
+        <DialogFooter>
+          <Button variant="outline" onClick={() => setOpen(false)}>Cancel</Button>
+          <Button variant="destructive" disabled={!selectedId || !confirmed || loading} onClick={removeProperty}>{loading ? <Loader2 className="h-4 w-4 animate-spin"/> : 'Confirm removal'}</Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+function NotificationsTab({ api }) {
+  const [notifications, setNotifications] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const load = useCallback(async () => {
+    try { const result = await api('notifications'); setNotifications(result.notifications || []); }
+    catch (error) { toast.error(error.message); }
+    finally { setLoading(false); }
+  }, [api]);
+  useEffect(() => { load(); }, [load]);
+  async function markRead(notificationId, read) {
+    await api(`notifications/${notificationId}`, { method: 'PATCH', body: JSON.stringify({ read }) });
+    load();
+  }
+  return <Card><CardHeader><CardTitle className="flex items-center gap-2"><Bell className="h-5 w-5"/>Notifications</CardTitle></CardHeader><CardContent>
+    {loading ? <Loader2 className="h-5 w-5 animate-spin"/> : notifications.length === 0 ? <p className="text-sm text-slate-500">No notifications.</p> : <div className="space-y-2">{notifications.map((item) => <div key={item.id} className={`rounded-lg border p-3 text-sm ${item.read_at ? 'opacity-70' : 'border-brand-300'}`}><div className="font-medium">{item.message}</div><div className="mt-1 flex items-center justify-between text-xs text-slate-500"><span>{item.type}</span><Button size="sm" variant="ghost" onClick={() => markRead(item.id, !item.read_at)}>{item.read_at ? 'Mark unread' : 'Mark read'}</Button></div></div>)}</div>}
+  </CardContent></Card>;
+}
+
 function PropertyCard({ property, onChanged, loc, profile }) {
   const [detail, setDetail] = useState(null);
   const [invitations, setInvitations] = useState([]);
@@ -1624,6 +1709,21 @@ function IssuesTab({ properties, profile }) {
       </CardContent>
     </Card>
   );
+}
+
+function RentLedgerTab({ api }) {
+  const [ledger, setLedger] = useState([]);
+  const [loading, setLoading] = useState(true);
+  useEffect(() => {
+    (async () => {
+      try { const result = await api('rent/ledger'); setLedger(result.ledger || []); }
+      catch (error) { toast.error(error.message); }
+      finally { setLoading(false); }
+    })();
+  }, [api]);
+  return <Card><CardHeader><CardTitle>Rent ledger</CardTitle><CardDescription>Recorded payments are not bank-confirmed until marked approved.</CardDescription></CardHeader><CardContent>
+    {loading ? <Loader2 className="h-5 w-5 animate-spin"/> : ledger.length === 0 ? <p className="text-sm text-slate-500">No tenancy rent records.</p> : <div className="space-y-3">{ledger.map((row) => <div key={row.tenancy_id} className="rounded-lg border p-4 space-y-2"><div className="flex flex-wrap justify-between gap-2"><div><div className="font-semibold">£{row.rent_amount || 0} / {row.rent_frequency}</div><div className="text-xs text-slate-500">Tenancy {row.tenancy_id}</div></div><Badge className={row.arrears ? 'bg-red-100 text-red-700' : 'bg-emerald-100 text-emerald-700'}>{row.arrears ? `Outstanding £${row.outstanding_balance}` : 'No outstanding balance'}</Badge></div><div className="space-y-1">{row.payment_history.length === 0 ? <p className="text-xs text-slate-500">No recorded payments.</p> : row.payment_history.map((payment) => <div key={payment.id} className="grid grid-cols-2 gap-2 rounded border px-3 py-2 text-xs sm:grid-cols-4"><span>£{payment.amount}</span><span>{payment.payment_date || 'No date'}</span><span>{payment.reference || 'No reference'}</span><span className={payment.confirmed ? 'text-emerald-700' : 'text-amber-700'}>{payment.confirmed ? 'Confirmed' : payment.status}</span></div>)}</div></div>)}</div>}
+  </CardContent></Card>;
 }
 
 function StatCard({ icon: Icon, label, value, color }) {
@@ -2234,6 +2334,8 @@ function Dashboard({ user, profile, onSignOut, loc, updateLoc }) {
             {profile?.role === 'landlord' && <TabsTrigger value="gallery"><Camera className="h-4 w-4 mr-2"/>Gallery</TabsTrigger>}
             {profile?.role === 'landlord' && <TabsTrigger value="payments"><Calendar className="h-4 w-4 mr-2"/>Payments</TabsTrigger>}
             <TabsTrigger value="chat"><MessageSquare className="h-4 w-4 mr-2"/>Chat</TabsTrigger>
+            <TabsTrigger value="notifications"><Bell className="h-4 w-4 mr-2"/>Notifications</TabsTrigger>
+            <TabsTrigger value="rent-ledger"><Calendar className="h-4 w-4 mr-2"/>Rent ledger</TabsTrigger>
             <TabsTrigger value="issues"><Wrench className="h-4 w-4 mr-2"/>{t('issues', lang)}</TabsTrigger>
             {profile?.role === 'landlord' && <TabsTrigger value="audit"><ShieldCheck className="h-4 w-4 mr-2"/>{t('audit', lang) || 'Audit'}</TabsTrigger>}
             {profile?.role === 'landlord' && <TabsTrigger value="compliance"><ShieldCheck className="h-4 w-4 mr-2"/>{t('compliance', lang)}</TabsTrigger>}
@@ -2245,6 +2347,7 @@ function Dashboard({ user, profile, onSignOut, loc, updateLoc }) {
               {profile?.role === 'landlord' && (
                 <div className="flex flex-wrap items-center gap-3">
                   <PropertyCreateDialog onCreated={loadAll} planInfo={planInfo} currentCount={properties.length}/>
+                  <RemovePropertyDialog properties={properties} onRemoved={loadAll}/>
                   <Button variant="outline" size="sm" type="button" onClick={() => router.push('/upgrade')}>Upgrade plan</Button>
                 </div>
               )}
@@ -2275,6 +2378,8 @@ function Dashboard({ user, profile, onSignOut, loc, updateLoc }) {
           <TabsContent value="payments"><PaymentsTab api={api} profile={profile} properties={properties} /></TabsContent>
           <TabsContent value="receipts"><ReceiptsTab api={api} profile={profile} /></TabsContent>
           <TabsContent value="chat"><ChatTab api={api} profile={profile} properties={properties} /></TabsContent>
+          <TabsContent value="notifications"><NotificationsTab api={api}/></TabsContent>
+          <TabsContent value="rent-ledger"><RentLedgerTab api={api}/></TabsContent>
           <TabsContent value="documents"><DocumentsTab api={api} profile={profile} properties={properties} /></TabsContent>
           <TabsContent value="maintenance"><MaintenanceTab api={api} profile={profile} properties={properties} /></TabsContent>
           <TabsContent value="receipts"><ReceiptsTab api={api} profile={profile} /></TabsContent>
