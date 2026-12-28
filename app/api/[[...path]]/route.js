@@ -4,6 +4,7 @@ import OpenAI from 'openai';
 import Stripe from 'stripe';
 import PDFDocument from 'pdfkit';
 import { randomBytes, createHash } from 'crypto';
+import { getPromotionConfig, getPromotionalCheckoutPriceId } from '@/lib/promotion';
 
 export const runtime = 'nodejs';
 export const maxDuration = 60;
@@ -91,8 +92,9 @@ async function checkOpenAiHealth() {
 
 function getPlanFromPriceId(priceId) {
   if (!priceId) return null;
-  if (priceId === process.env.STRIPE_PRICE_PRO_MONTHLY || priceId === process.env.NEXT_PUBLIC_STRIPE_PRICE_PRO) return 'pro';
-  if (priceId === process.env.STRIPE_PRICE_BUSINESS_MONTHLY || priceId === process.env.NEXT_PUBLIC_STRIPE_PRICE_BUSINESS) return 'business';
+  const promotion = getPromotionConfig();
+  if ([process.env.STRIPE_PRICE_PRO_MONTHLY, process.env.NEXT_PUBLIC_STRIPE_PRICE_PRO, promotion.plans.pro.promotionalPriceId].includes(priceId)) return 'pro';
+  if ([process.env.STRIPE_PRICE_BUSINESS_MONTHLY, process.env.NEXT_PUBLIC_STRIPE_PRICE_BUSINESS, promotion.plans.business.promotionalPriceId].includes(priceId)) return 'business';
   if (priceId === process.env.STRIPE_PRICE_FREE) return 'free';
   return null;
 }
@@ -621,6 +623,11 @@ async function handle(request, { params }) {
       return json({ received: true });
     }
 
+    // Public: promotion and pricing configuration
+    if (path === 'pricing/promotion' && method === 'GET') {
+      return json({ promotion: getPromotionConfig() });
+    }
+
     // Public: health check
     if (path === '' || path === 'root') {
       return json({ message: 'AI Tenancy Manager API ready', timestamp: new Date().toISOString() });
@@ -796,19 +803,29 @@ async function handle(request, { params }) {
       const body = await request.json();
       const price_id = body.price_id || body.priceId;
       if (!price_id) return json({ error: 'price_id required' }, 400);
-      const allowedPrices = [process.env.STRIPE_PRICE_PRO_MONTHLY, process.env.STRIPE_PRICE_BUSINESS_MONTHLY];
-      if (!allowedPrices.includes(price_id)) return json({ error: 'Invalid price_id' }, 400);
+      const promotion = getPromotionConfig();
+      const plan = getPlanFromPriceId(price_id);
+      if (!['pro', 'business'].includes(plan)) return json({ error: 'Invalid price_id' }, 400);
+      const checkoutPriceId = getPromotionalCheckoutPriceId(plan);
+      if (!checkoutPriceId) return json({ error: 'No checkout price configured for this plan' }, 500);
       const customerId = await ensureStripeCustomer(admin, user);
       const baseUrl = getAppBaseUrl();
       const session = await stripe.checkout.sessions.create({
         customer: customerId,
         payment_method_types: ['card'],
         mode: 'subscription',
-        line_items: [{ price: price_id, quantity: 1 }],
+        line_items: [{ price: checkoutPriceId, quantity: 1 }],
         success_url: `${baseUrl}/?checkout=success`,
         cancel_url: `${baseUrl}/?checkout=cancel`,
         subscription_data: {
-          metadata: { supabase_user_id: user.id },
+          metadata: {
+            supabase_user_id: user.id,
+            plan,
+            promotion_enabled: promotion.plans[plan].enabled ? 'true' : 'false',
+            promotion_discount_percent: promotion.plans[plan].enabled ? String(promotion.discountPercent) : '0',
+            standard_price_id: promotion.plans[plan].standardPriceId || '',
+            checkout_price_id: checkoutPriceId,
+          },
         },
       });
       return json({ sessionId: session.id, url: session.url });

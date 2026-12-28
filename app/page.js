@@ -20,6 +20,7 @@ import { Sheet, SheetContent, SheetTrigger } from '@/components/ui/sheet';
 import { Building2, Sparkles, FileText, Camera, Wrench, ShieldCheck, LogOut, Plus, Loader2, ArrowRight, CheckCircle2, AlertTriangle, ScanSearch, Home, ChevronLeft, Upload, Send, Trash2, Calendar, Mail, TrendingUp, Bot, MessageSquare, Menu, X } from 'lucide-react';
 import { t, detectLocale, saveLocale, formatCurrency } from '@/lib/i18n';
 import { useLocaleState, ThemeToggle, SettingsDialog, AIRentEstimator, AICoPilot, AIDisputeBuilder, PrintInventoryButton } from '@/lib/features';
+import { getPromotionConfig } from '@/lib/promotion';
 
 const supabase = getSupabaseClient();
 
@@ -191,16 +192,24 @@ function Landing({ onGetStarted, onSignIn, loc, updateLoc }) {
             <p className="mt-4 text-sm text-slate-500">All plans include secure tenancy storage, inventory export, tenant access and ongoing updates.</p>
           </div>
           <div className="grid grid-cols-1 md:grid-cols-3 gap-6 max-w-5xl mx-auto">
-            {[
-              {name:'Free', price:'£0', period:'forever', features:['1 property', '10 AI runs / month', 'All AI tools', 'Multi-language UI', 'Community support'], cta:'Start free', highlight:false},
-              {name:'Pro', price:'£19', period:'/ month', features:['Up to 10 properties', '200 AI runs / month', 'PDF inventory exports', 'AI Dispute Evidence Builder', 'Email tenants', 'Priority support'], cta:'Start Pro', highlight:true},
-              {name:'Business', price:'£49', period:'/ month', features:['Advanced property management', 'Custom reporting', 'Audit logs export', 'Custom compliance workflows', 'API access', 'Priority support'], cta:'Contact sales', highlight:false},
-            ].map((p, i) => (
+            {(() => {
+              const promotion = getPromotionConfig();
+              return [
+                {name:'Free', price:'£0', period:'forever', features:['1 property', '10 AI runs / month', 'All AI tools', 'Multi-language UI', 'Community support'], cta:'Start free', highlight:false},
+                {name:'Pro', price:promotion.plans.pro.standardMonthlyAmount, promotionalPrice:promotion.plans.pro.promotionalMonthlyAmount, promotionEnabled:promotion.plans.pro.enabled, period:'/ month', features:['Up to 10 properties', '200 AI runs / month', 'PDF inventory exports', 'AI Dispute Evidence Builder', 'Email tenants', 'Priority support'], cta:'Start Pro', highlight:true},
+                {name:'Business', price:promotion.plans.business.standardMonthlyAmount, promotionalPrice:promotion.plans.business.promotionalMonthlyAmount, promotionEnabled:promotion.plans.business.enabled, period:'/ month', features:['Advanced property management', 'Custom reporting', 'Audit logs export', 'Custom compliance workflows', 'API access', 'Priority support'], cta:'Choose Business', highlight:false},
+              ];
+            })().map((p, i) => (
               <Card key={i} className={`relative ${p.highlight ? 'border-brand-500 border-2 shadow-2xl md:scale-105' : 'border-slate-200 dark:border-slate-800'}`}>
                 {p.highlight && <div className="absolute -top-3 left-1/2 -translate-x-1/2 bg-brand-500 text-white text-xs font-bold px-3 py-1 rounded-full">MOST POPULAR</div>}
                 <CardHeader>
                   <CardTitle className="text-xl">{p.name}</CardTitle>
-                  <div className="mt-2"><span className="text-4xl font-black text-slate-900 dark:text-slate-100">{p.price}</span><span className="text-slate-500 text-sm ml-1">{p.period}</span></div>
+                  {p.promotionEnabled && <Badge className="mb-2 bg-emerald-100 text-emerald-800">50% OFF – LAUNCH OFFER</Badge>}
+                  <div className="mt-2">
+                    {p.promotionEnabled && <span className="mr-2 text-lg text-slate-400 line-through">{p.price}</span>}
+                    <span className="text-4xl font-black text-slate-900 dark:text-slate-100">{p.promotionEnabled ? p.promotionalPrice : p.price}</span>
+                    <span className="text-slate-500 text-sm ml-1">{p.period}</span>
+                  </div>
                 </CardHeader>
                 <CardContent>
                   <ul className="space-y-2 mb-6">{p.features.map((f, j) => <li key={j} className="flex gap-2 text-sm text-slate-700 dark:text-slate-300"><CheckCircle2 className="h-4 w-4 text-brand-500 flex-shrink-0 mt-0.5"/>{f}</li>)}</ul>
@@ -228,8 +237,21 @@ function Landing({ onGetStarted, onSignIn, loc, updateLoc }) {
                     </Button>
                   ) : p.name === 'Business' ? (
                     <Button
-                      onClick={() => {
-                        window.location.href = 'mailto:thehomeproof@outlook.com?subject=Business%20Plan%20Enquiry';
+                      onClick={async () => {
+                        try {
+                          const { data: { session } } = await supabase.auth.getSession();
+                          if (!session) { toast.error('Please sign in first'); return; }
+                          const res = await fetch('/api/stripe/create-checkout-session', {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${session.access_token}` },
+                            body: JSON.stringify({ price_id: process.env.NEXT_PUBLIC_STRIPE_PRICE_BUSINESS })
+                          });
+                          const { url, error } = await res.json();
+                          if (error) throw new Error(error);
+                          window.location.href = url;
+                        } catch (e) {
+                          toast.error(e.message || 'Failed to start checkout');
+                        }
                       }}
                       className="w-full"
                       variant="outline"

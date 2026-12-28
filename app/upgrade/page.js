@@ -7,6 +7,7 @@ import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
 import { toast } from 'sonner';
 import { CheckCircle2 } from 'lucide-react';
+import { getPromotionConfig } from '@/lib/promotion';
 
 const supabase = getSupabaseClient();
 
@@ -38,6 +39,7 @@ export default function UpgradePage() {
     }
   }
 
+  const promotion = getPromotionConfig();
   const pricingPlans = [
     {
       name: 'Free',
@@ -49,7 +51,9 @@ export default function UpgradePage() {
     },
     {
       name: 'Pro',
-      price: '£19',
+      price: promotion.plans.pro.standardMonthlyAmount,
+      promotionalPrice: promotion.plans.pro.promotionalMonthlyAmount,
+      promotionEnabled: promotion.plans.pro.enabled,
       period: '/ month',
       features: ['Up to 10 properties', '200 AI runs / month', 'PDF inventory exports', 'AI Dispute Evidence Builder', 'Email tenants', 'Priority support'],
       ctaText: 'Upgrade to Pro',
@@ -57,11 +61,13 @@ export default function UpgradePage() {
     },
     {
       name: 'Business',
-      price: '£49',
+      price: promotion.plans.business.standardMonthlyAmount,
+      promotionalPrice: promotion.plans.business.promotionalMonthlyAmount,
+      promotionEnabled: promotion.plans.business.enabled,
       period: '/ month',
       features: ['Advanced property management', 'Custom reporting', 'Audit logs export', 'Custom compliance workflows', 'API access', 'Priority support'],
-      ctaText: 'Contact sales',
-      action: 'sales',
+      ctaText: 'Upgrade to Business',
+      action: 'business',
     },
   ];
 
@@ -81,7 +87,12 @@ export default function UpgradePage() {
               {plan.name === 'Pro' && <div className="absolute -top-3 left-1/2 -translate-x-1/2 bg-brand-500 text-white text-xs font-bold px-3 py-1 rounded-full">MOST POPULAR</div>}
               <CardHeader>
                 <CardTitle className="text-xl">{plan.name}</CardTitle>
-                <div className="mt-2"><span className="text-4xl font-black text-slate-900 dark:text-slate-100">{plan.price}</span><span className="text-slate-500 text-sm ml-1">{plan.period}</span></div>
+                {plan.promotionEnabled && <Badge className="mb-2 bg-emerald-100 text-emerald-800">50% OFF – LAUNCH OFFER</Badge>}
+                <div className="mt-2">
+                  {plan.promotionEnabled && <span className="mr-2 text-lg text-slate-400 line-through">{plan.price}</span>}
+                  <span className="text-4xl font-black text-slate-900 dark:text-slate-100">{plan.promotionEnabled ? plan.promotionalPrice : plan.price}</span>
+                  <span className="text-slate-500 text-sm ml-1">{plan.period}</span>
+                </div>
               </CardHeader>
               <CardContent>
                 <ul className="space-y-2 mb-6">
@@ -96,8 +107,8 @@ export default function UpgradePage() {
                   <Button type="button" className="w-full bg-brand-500 hover:bg-brand-600 text-white" onClick={() => handleCheckout(process.env.NEXT_PUBLIC_STRIPE_PRICE_PRO)}>
                     {plan.ctaText}
                   </Button>
-                ) : plan.action === 'sales' ? (
-                  <Button type="button" variant="outline" className="w-full" onClick={() => { window.location.href = 'mailto:thehomeproof@outlook.com?subject=Business%20Plan%20Enquiry'; }}>
+                ) : plan.action === 'business' ? (
+                  <Button type="button" className="w-full bg-brand-500 hover:bg-brand-600 text-white" onClick={() => handleCheckout(process.env.NEXT_PUBLIC_STRIPE_PRICE_BUSINESS)}>
                     {plan.ctaText}
                   </Button>
                 ) : (
