@@ -17,10 +17,11 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogTrigger, Dialog
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { toast } from 'sonner';
 import { Sheet, SheetContent, SheetTrigger } from '@/components/ui/sheet';
-import { Building2, Sparkles, FileText, Camera, Wrench, ShieldCheck, LogOut, Plus, Loader2, ArrowRight, CheckCircle2, AlertTriangle, ScanSearch, Home, ChevronLeft, Upload, Send, Trash2, Calendar, Mail, TrendingUp, Bot, MessageSquare, Menu, X } from 'lucide-react';
+import { Building2, Sparkles, FileText, Camera, Wrench, ShieldCheck, LogOut, Plus, Loader2, ArrowRight, CheckCircle2, AlertTriangle, ScanSearch, Home, ChevronLeft, Upload, Send, Trash2, Calendar, Mail, TrendingUp, Bot, MessageSquare, Menu, X, Copy } from 'lucide-react';
 import { t, detectLocale, saveLocale, formatCurrency } from '@/lib/i18n';
 import { useLocaleState, ThemeToggle, SettingsDialog, AIRentEstimator, AICoPilot, AIDisputeBuilder, PrintInventoryButton } from '@/lib/features';
 import { getPromotionConfig } from '@/lib/promotion';
+import { getPropertyEntitlement } from '@/lib/propertyEntitlements';
 
 const supabase = getSupabaseClient();
 
@@ -96,9 +97,9 @@ function Landing({ onGetStarted, onSignIn, loc, updateLoc }) {
             </div>
             <div className="mt-8 grid gap-4 sm:grid-cols-3">
               {[
-                {n:'Real case-ready evidence', l:'Turn photos, contracts and repair notes into tribunal-ready proof.'},
+                {n:'Time-stamped records', l:'Organise photos, contracts and repair notes in one tenancy record.'},
                 {n:'Built for landlords & tenants', l:'Streamline inventory, disputes and compliance in one place.'},
-                {n:'Free during beta', l:'No card required. Start with your first property today.'},
+                {n:'Free plan', l:'No card required. Start with your first property today.'},
               ].map((s, i) => (
                 <div key={i} className="rounded-3xl border border-slate-200 bg-white/90 p-5 text-left shadow-sm dark:border-slate-800 dark:bg-slate-900/80">
                   <div className="text-base font-semibold text-slate-900 dark:text-slate-100">{s.n}</div>
@@ -126,10 +127,10 @@ function Landing({ onGetStarted, onSignIn, loc, updateLoc }) {
           </div>
           <div className="grid gap-4 md:grid-cols-3 mb-10 text-center">
             {[
-              {title:'Inventory & evidence in minutes', desc:'AI auto-tags rooms, items and damage for fast, tribunal-ready reporting.'},
+              {title:'Inventory & evidence in minutes', desc:'AI assists with room, item and damage observations from photos.'},
               {title:'Tenant-friendly workflows', desc:'Invite tenants, share documents and resolve disputes together.'},
               {title:'Landlord & tenant workflows', desc:'Keep landlords and tenants aligned with fast invites, shared records, and clear dispute tracking.'},
-              {title:'Trusted compliance engine', desc:'Track contracts, rent offers and move-in records in one secure place.'},
+              {title:'Compliance tracking', desc:'Track contracts, rent dates and move-in records in one place.'},
             ].map((item, idx) => (
               <div key={idx} className="rounded-3xl border border-slate-200 bg-white p-6 shadow-sm dark:border-slate-800 dark:bg-slate-900">
                 <div className="text-sm font-semibold uppercase tracking-[0.2em] text-brand-600">{item.title}</div>
@@ -144,7 +145,7 @@ function Landing({ onGetStarted, onSignIn, loc, updateLoc }) {
               {icon:ScanSearch, title:t('aiDamage', lang), desc:t('damageDesc', lang), color:'bg-amber-100 text-amber-600'},
               {icon:TrendingUp, title:t('aiRent', lang), desc:t('rentDesc', lang), color:'bg-cyan-100 text-cyan-600'},
               {icon:Bot, title:t('aiCopilot', lang), desc:t('copilotDesc', lang), color:'bg-violet-100 text-violet-600'},
-              {icon:ShieldCheck, title:'Dispute Evidence Builder', desc:'AI compiles all your inventories, inspections, issues & contracts into a tribunal-ready evidence bundle.', color:'bg-rose-100 text-rose-600'},
+              {icon:ShieldCheck, title:'Dispute Evidence Builder', desc:'AI organises inventories, inspections, issues and contracts into a reviewable evidence bundle.', color:'bg-rose-100 text-rose-600'},
             ].map((f, i) => (
               <Card key={i} className="border-slate-200 dark:border-slate-800 hover:shadow-lg hover:-translate-y-1 transition-all">
                 <CardContent className="pt-6">
@@ -164,13 +165,13 @@ function Landing({ onGetStarted, onSignIn, loc, updateLoc }) {
           <div className="text-center max-w-2xl mx-auto mb-14">
             <Badge className="mb-3 bg-brand-100 text-brand-700">How it works</Badge>
             <h2 className="text-3xl md:text-4xl font-bold text-slate-900 dark:text-slate-100">From check-in to check-out, fully automated.</h2>
-            <p className="mt-4 text-slate-600 dark:text-slate-400">Three steps. Zero spreadsheets. Bulletproof evidence.</p>
+            <p className="mt-4 text-slate-600 dark:text-slate-400">Three steps. A clearer tenancy record.</p>
           </div>
           <div className="grid grid-cols-1 md:grid-cols-3 gap-6 max-w-5xl mx-auto">
             {[
               {n:'01', t:'Add your property', d:'Sign up, add an address. Invite your tenant by email. Done in 60 seconds.'},
               {n:'02', t:'Capture proof with AI', d:'Snap photos. Upload your contract PDF. AI generates inventories, reads contracts, and tracks compliance.'},
-              {n:'03', t:'Win every dispute', d:'When something goes wrong, AI builds a tribunal-ready evidence bundle from your existing data — instantly.'},
+              {n:'03', t:'Build an evidence bundle', d:'When something goes wrong, AI organises your inventories, inspections, issues and contracts for human review.'},
             ].map((s, i) => (
               <div key={i} className="relative p-6 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950">
                 <div className="text-5xl font-black text-brand-500/20 absolute top-3 right-4">{s.n}</div>
@@ -196,8 +197,8 @@ function Landing({ onGetStarted, onSignIn, loc, updateLoc }) {
               const promotion = getPromotionConfig();
               return [
                 {name:'Free', price:'£0', period:'forever', features:['1 property', '10 AI runs / month', 'All AI tools', 'Multi-language UI', 'Community support'], cta:'Start free', highlight:false},
-                {name:'Pro', price:promotion.plans.pro.standardMonthlyAmount, promotionalPrice:promotion.plans.pro.promotionalMonthlyAmount, promotionEnabled:promotion.plans.pro.enabled, period:'/ month', features:['Up to 10 properties', '200 AI runs / month', 'PDF inventory exports', 'AI Dispute Evidence Builder', 'Email tenants', 'Priority support'], cta:'Start Pro', highlight:true},
-                {name:'Business', price:promotion.plans.business.standardMonthlyAmount, promotionalPrice:promotion.plans.business.promotionalMonthlyAmount, promotionEnabled:promotion.plans.business.enabled, period:'/ month', features:['Advanced property management', 'Custom reporting', 'Audit logs export', 'Custom compliance workflows', 'API access', 'Priority support'], cta:'Choose Business', highlight:false},
+                {name:'Pro', price:promotion.plans.pro.standardMonthlyAmount, promotionalPrice:promotion.plans.pro.promotionalMonthlyAmount, promotionEnabled:promotion.plans.pro.enabled, period:'/month, billed monthly', features:['Up to 10 properties', '200 AI runs / month', 'PDF inventory exports', 'AI Dispute Evidence Builder', 'Email tenants', 'Priority support'], cta:'Start Pro', highlight:true},
+                {name:'Business', price:promotion.plans.business.standardMonthlyAmount, promotionalPrice:promotion.plans.business.promotionalMonthlyAmount, promotionEnabled:promotion.plans.business.enabled, period:'/month, billed monthly', features:['Advanced property management', 'Custom reporting', 'Audit logs export', 'Custom compliance workflows', 'API access', 'Priority support'], cta:'Choose Business', highlight:false},
               ];
             })().map((p, i) => (
               <Card key={i} className={`relative ${p.highlight ? 'border-brand-500 border-2 shadow-2xl md:scale-105' : 'border-slate-200 dark:border-slate-800'}`}>
@@ -300,7 +301,7 @@ function Landing({ onGetStarted, onSignIn, loc, updateLoc }) {
             <Badge className="mb-3 bg-brand-500 text-white hover:bg-brand-500">About HomeProof</Badge>
             <h2 className="text-3xl md:text-4xl font-bold">Built by people who&apos;ve been on both sides of a deposit dispute.</h2>
             <p className="mt-4 text-slate-300">Every year, UK tenants lose over £100 million in unfair deposit deductions. Landlords lose just as much chasing repair claims and disputes that drag on for months.</p>
-            <p className="mt-3 text-slate-300">HomeProof is the AI layer that solves it — turning every photo, document, and message into structured, time-stamped, tribunal-ready evidence. So when something goes wrong, the truth is already on the record.</p>
+            <p className="mt-3 text-slate-300">HomeProof helps organise photos, documents and messages into structured, time-stamped tenancy records. AI outputs are generated observations and must be reviewed before use.</p>
             <p className="mt-3 text-brand-400 font-semibold">Proof for every part of your tenancy.</p>
           </div>
           <div className="grid grid-cols-2 gap-4">
@@ -328,12 +329,12 @@ function Landing({ onGetStarted, onSignIn, loc, updateLoc }) {
           </div>
           <div className="space-y-3">
             {[
-              {q:'Is HomeProof legally binding evidence?', a:'HomeProof generates time-stamped, AI-analyzed documentation that has been used in UK tribunals (TDS, DPS, MyDeposits) and small claims court. AI outputs should be reviewed by a qualified professional for high-value disputes.'},
+              {q:'Is HomeProof legally binding evidence?', a:'No. HomeProof records documents and generates AI-assisted summaries. It does not verify facts or provide legal advice. Review outputs and seek qualified professional advice for disputes.'},
               {q:'Do I need to be a landlord to use it?', a:'No — tenants get equal access to AI inventories, contract reading, damage detection, and dispute evidence. The platform is designed to be fair to both sides.'},
               {q:'How does the AI work?', a:'We use OpenAI GPT-4o with Vision. Your data stays in your private Supabase workspace; we never train on your data.'},
               {q:'Can I export my data?', a:'Yes. PDF export is built-in for inventories. Full data export is included in Pro and Business plans.'},
               {q:'What countries does it support?', a:'The app works in 8 languages and 19 currencies. AI legal advice is most accurate for UK tenancies but adapts to your country when specified.'},
-              {q:'How secure is my data?', a:'All data is stored in Supabase with row-level security. Files are stored in encrypted buckets. We use industry-standard JWT authentication and follow GDPR principles.'},
+              {q:'How secure is my data?', a:'Data is stored in Supabase with row-level security and server-side authorization. Authentication uses JWT sessions. Access controls and retention practices should be reviewed against your requirements.'},
             ].map((f, i) => (
               <details key={i} className="group p-5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 [&_summary::-webkit-details-marker]:hidden">
                 <summary className="flex items-center justify-between cursor-pointer font-semibold text-slate-900 dark:text-slate-100">{f.q}<ArrowRight className="h-4 w-4 transition-transform group-open:rotate-90"/></summary>
@@ -347,7 +348,7 @@ function Landing({ onGetStarted, onSignIn, loc, updateLoc }) {
       <section className="py-20">
         <div className="container mx-auto px-6 text-center">
           <h2 className="text-3xl md:text-4xl font-bold text-slate-900 dark:text-slate-100">Ready to upgrade your tenancy?</h2>
-          <p className="mt-4 text-slate-600 dark:text-slate-400 max-w-xl mx-auto">Free during beta. No credit card. Set up in 60 seconds.</p>
+          <p className="mt-4 text-slate-600 dark:text-slate-400 max-w-xl mx-auto">Free plan available. No credit card required.</p>
           <Button onClick={onGetStarted} size="lg" className="mt-8 bg-brand-500 hover:bg-brand-600">{t('startFree', lang)} <ArrowRight className="ml-2 h-4 w-4"/></Button>
         </div>
       </section>
@@ -517,8 +518,11 @@ function PropertyCreateDialog({ onCreated, planInfo, currentCount }) {
   const [open, setOpen] = useState(false);
   const [form, setForm] = useState({ name: '', address_line1: '', address_line2: '', city: '', postcode: '', country: 'UK' });
   const [loading, setLoading] = useState(false);
-  const maxProperties = planInfo?.max_properties;
-  const limitReached = typeof maxProperties === 'number' && currentCount >= maxProperties;
+  const entitlement = getPropertyEntitlement(planInfo?.plan || planInfo?.plan_id);
+  const limitReached = entitlement.enabled
+    && typeof entitlement.allowance === 'number'
+    && typeof currentCount === 'number'
+    && currentCount >= entitlement.allowance;
 
   async function submit() {
     setLoading(true);
@@ -1079,6 +1083,7 @@ function TenancyDialog({ propertyId, onCreated }) {
   const [rooms, setRooms] = useState([]);
   const [roomIds, setRoomIds] = useState([]);
   const [loading, setLoading] = useState(false);
+  const [invitationResults, setInvitationResults] = useState([]);
 
   useEffect(() => {
     if (!open) return;
@@ -1104,11 +1109,12 @@ function TenancyDialog({ propertyId, onCreated }) {
     setLoading(true);
     try {
       const result = await api('tenancies', { method: 'POST', body: JSON.stringify({ ...form, tenants, scope, room_ids: scope === 'room' ? roomIds : [], property_id: propertyId, rent_amount: parseFloat(form.rent_amount)||null, deposit_amount: parseFloat(form.deposit_amount)||null }) });
-      toast.success('Tenancy created');
+      toast.success('Tenancy and invitations created');
+      setInvitationResults(result.invitations || []);
       if (result.warning) {
         toast.error(result.warning);
       }
-      setOpen(false); onCreated();
+      onCreated();
     } catch (e) {
       toast.error(e.message);
     } finally {
@@ -1177,6 +1183,51 @@ function TenancyDialog({ propertyId, onCreated }) {
             <div><Label>Deposit (£)</Label><Input type="number" value={form.deposit_amount} onChange={(e)=>setForm({...form,deposit_amount:e.target.value})}/></div>
           </div>
         </div>
+        {invitationResults.length > 0 && (
+          <div className="mt-4 space-y-3">
+            <div className="text-sm font-semibold text-slate-900">Invitation results</div>
+            {invitationResults.map((invitation) => (
+              <div key={invitation.id} className="rounded-lg border p-3 space-y-2">
+                <div className="text-sm font-medium">{invitation.tenant_name}</div>
+                <div className="text-xs text-slate-600 break-all">{invitation.email}</div>
+                <div className="flex flex-wrap gap-2 text-xs">
+                  <Badge variant="outline">Status: {invitation.status}</Badge>
+                  <Badge variant="outline">Email: {invitation.email_status}</Badge>
+                </div>
+                {invitation.email_error && <p className="text-xs text-red-600">{invitation.email_error}</p>}
+                <p className="text-xs text-slate-500">Expires: {new Date(invitation.expires_at).toLocaleString()}</p>
+                <div className="flex flex-wrap gap-2">
+                  <Button type="button" size="sm" variant="outline" onClick={async () => {
+                    try {
+                      await navigator.clipboard.writeText(invitation.invite_link);
+                      toast.success('Invitation link copied');
+                    } catch {
+                      toast.error('Could not copy the invitation link');
+                    }
+                  }}><Copy className="h-3 w-3 mr-1"/>Copy Invitation Link</Button>
+                  {invitation.status === 'pending' && (
+                    <Button type="button" size="sm" variant="outline" onClick={async () => {
+                      try {
+                        const result = await api(`invitations/${invitation.id}/resend`, { method: 'POST' });
+                        setInvitationResults((current) => current.map((item) => item.id === invitation.id ? { ...item, status: 'pending', email_status: result.email_status, invite_link: result.invite_link, email_error: null } : item));
+                        toast.success('Invitation resent');
+                      } catch (error) { toast.error(error.message); }
+                    }}><Mail className="h-3 w-3 mr-1"/>Resend Invitation</Button>
+                  )}
+                  {invitation.status === 'pending' && (
+                    <Button type="button" size="sm" variant="outline" onClick={async () => {
+                      try {
+                        await api(`invitations/${invitation.id}/revoke`, { method: 'POST' });
+                        setInvitationResults((current) => current.map((item) => item.id === invitation.id ? { ...item, status: 'revoked' } : item));
+                        toast.success('Invitation revoked');
+                      } catch (error) { toast.error(error.message); }
+                    }}><X className="h-3 w-3 mr-1"/>Revoke Invitation</Button>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
         <DialogFooter><Button onClick={submit} disabled={loading} className="bg-brand-500 hover:bg-brand-600">{loading?<Loader2 className="h-4 w-4 animate-spin"/>:'Create'}</Button></DialogFooter>
       </DialogContent>
     </Dialog>
@@ -1185,7 +1236,17 @@ function TenancyDialog({ propertyId, onCreated }) {
 
 function PropertyCard({ property, onChanged, loc, profile }) {
   const [detail, setDetail] = useState(null);
-  const load = useCallback(async () => { try { const r = await api(`properties/${property.id}`); setDetail(r); } catch(e){ toast.error(e.message); } }, [property.id]);
+  const [invitations, setInvitations] = useState([]);
+  const load = useCallback(async () => {
+    try {
+      const r = await api(`properties/${property.id}`);
+      setDetail(r);
+      if (profile?.role === 'landlord') {
+        const invitationResult = await api(`invitations?property_id=${encodeURIComponent(property.id)}`);
+        setInvitations(invitationResult.invitations || []);
+      }
+    } catch(e){ toast.error(e.message); }
+  }, [property.id, profile?.role]);
   useEffect(() => { load(); }, [load]);
 
   return (
@@ -1229,6 +1290,42 @@ function PropertyCard({ property, onChanged, loc, profile }) {
             </Button>
           ) : null}
         </div>
+        {profile?.role === 'landlord' && invitations.length > 0 && (
+          <div className="space-y-2">
+            <div className="text-sm font-semibold text-slate-900">Tenant invitations</div>
+            {invitations.map((invitation) => (
+              <div key={invitation.id} className="rounded-lg border p-3 text-xs space-y-1">
+                <div className="font-medium text-sm">{invitation.tenant_name}</div>
+                <div className="break-all text-slate-600">{invitation.email}</div>
+                {invitation.rooms?.length > 0 && <div>Room: {invitation.rooms.map((room) => room.name).join(', ')}</div>}
+                <div className="flex flex-wrap gap-2 pt-1">
+                  <Badge variant="outline">Status: {invitation.status}</Badge>
+                  <Badge variant="outline">Email: {invitation.email_status}</Badge>
+                </div>
+                {invitation.email_error && <div className="text-red-600">{invitation.email_error}</div>}
+                <div className="text-slate-500">Expires: {new Date(invitation.expires_at).toLocaleString()}</div>
+                {invitation.status === 'pending' && (
+                  <div className="flex flex-wrap gap-2 pt-2">
+                    <Button size="sm" variant="outline" onClick={async () => {
+                      try {
+                        await api(`invitations/${invitation.id}/resend`, { method: 'POST' });
+                        toast.success('Invitation resent');
+                        load();
+                      } catch (error) { toast.error(error.message); }
+                    }}><Mail className="h-3 w-3 mr-1"/>Resend</Button>
+                    <Button size="sm" variant="outline" onClick={async () => {
+                      try {
+                        await api(`invitations/${invitation.id}/revoke`, { method: 'POST' });
+                        toast.success('Invitation revoked');
+                        load();
+                      } catch (error) { toast.error(error.message); }
+                    }}><X className="h-3 w-3 mr-1"/>Revoke</Button>
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
         {detail?.tenancies?.length > 0 && (
           <div className="text-xs text-slate-600 dark:text-slate-400 space-y-2">
             {detail.tenancies.map(t => (
