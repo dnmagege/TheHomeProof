@@ -1024,6 +1024,43 @@ async function handle(request, { params }) {
       return json({ activity_logs: data });
     }
 
+    if (path === 'tenant/dashboard' && method === 'GET') {
+      if (profile?.role !== 'tenant') return json({ error: 'Tenant access required' }, 403);
+      const { data: occupancy } = await admin
+        .from('tenancy_occupants')
+        .select('tenancy_id, first_name, last_name, email, is_lead')
+        .eq('user_id', user.id);
+      const tenancyIds = [...new Set((occupancy || []).map((item) => item.tenancy_id).filter(Boolean))];
+      if (tenancyIds.length === 0) return json({ tenant: { name: profile.name || user.email }, tenancy: null, property: null, landlord: null, room: null, inspections: [], maintenance: [], unread_messages: 0, unread_notifications: 0 });
+
+      const { data: tenancies } = await admin.from('tenancies').select('*').in('id', tenancyIds).order('created_at', { ascending: false });
+      const tenancy = (tenancies || []).find((item) => item.status === 'active') || tenancies?.[0];
+      if (!tenancy) return json({ tenant: { name: profile.name || user.email }, tenancy: null, property: null, landlord: null, room: null, inspections: [], maintenance: [], unread_messages: 0, unread_notifications: 0 });
+
+      const [{ data: property }, { data: landlord }, { data: assignments }, { data: inspections }, { data: maintenance }, { count: unreadMessages }, { count: unreadNotifications }] = await Promise.all([
+        admin.from('properties').select('*').eq('id', tenancy.property_id).maybeSingle(),
+        admin.from('profiles').select('id,name,email,phone').eq('id', tenancy.landlord_id).maybeSingle(),
+        admin.from('tenancy_room_assignments').select('room_id, rooms(*)').eq('tenancy_id', tenancy.id).is('ended_at', null),
+        admin.from('inspections').select('*').eq('tenancy_id', tenancy.id).gte('scheduled_at', new Date().toISOString()).neq('status', 'cancelled').order('scheduled_at', { ascending: true }).limit(10),
+        admin.from('maintenance_requests').select('*').eq('tenancy_id', tenancy.id).neq('status', 'closed').neq('status', 'resolved').order('created_at', { ascending: false }).limit(20),
+        admin.from('messages').select('id', { count: 'exact', head: true }).eq('tenancy_id', tenancy.id).eq('recipient_id', user.id).is('read_at', null),
+        admin.from('notifications').select('id', { count: 'exact', head: true }).eq('user_id', user.id).is('read_at', null),
+      ]);
+      const room = assignments?.[0]?.rooms || null;
+      const occupant = occupancy.find((item) => item.tenancy_id === tenancy.id);
+      return json({
+        tenant: { name: occupant ? [occupant.first_name, occupant.last_name].filter(Boolean).join(' ').trim() || profile.name || user.email : profile.name || user.email, email: occupant?.email || user.email },
+        tenancy,
+        property,
+        landlord: landlord ? { name: landlord.name, email: landlord.email, phone: landlord.phone } : null,
+        room,
+        inspections: inspections || [],
+        maintenance: maintenance || [],
+        unread_messages: unreadMessages || 0,
+        unread_notifications: unreadNotifications || 0,
+      });
+    }
+
     if (path === 'me' && method === 'GET') {
       return json({ user: { id: user.id, email: user.email, user_metadata: user.user_metadata }, profile });
     }
@@ -1361,8 +1398,22 @@ async function handle(request, { params }) {
           : null;
         if (!linkedTenancy?.data?.length) return json({ error: 'Not authorized' }, 403);
       }
-      const { data: tenancies } = await admin.from('tenancies').select('*').eq('property_id', id);
-      const { data: inventories } = await admin.from('inventories').select('*').eq('property_id', id).order('created_at', { ascending: false });
+      let tenancies = [];
+      let inventories = [];
+      if (profile?.role === 'landlord') {
+        const tenancyResult = await admin.from('tenancies').select('*').eq('property_id', id);
+        tenancies = tenancyResult.data || [];
+        const inventoryResult = await admin.from('inventories').select('*').eq('property_id', id).order('created_at', { ascending: false });
+        inventories = inventoryResult.data || [];
+      } else {
+        const occupancy = await admin.from('tenancy_occupants').select('tenancy_id').eq('user_id', user.id);
+        const tenancyIds = [...new Set((occupancy.data || []).map((item) => item.tenancy_id).filter(Boolean))];
+        if (tenancyIds.length) {
+          const tenancyResult = await admin.from('tenancies').select('*').in('id', tenancyIds).eq('property_id', id);
+          tenancies = tenancyResult.data || [];
+        }
+      }
+      const { data: inventoriesLinked } = await admin.from('inventories').select('*').eq('property_id', id).order('created_at', { ascending: false });
       const { data: inspections } = await admin.from('inspections').select('*').eq('property_id', id).order('created_at', { ascending: false });
       const { data: issues } = await admin.from('issues').select('*').eq('property_id', id).order('created_at', { ascending: false });
       const { data: compliance } = await admin.from('compliance_items').select('*').eq('property_id', id);
@@ -1370,6 +1421,13 @@ async function handle(request, { params }) {
         .from('contracts')
         .select('*, tenancies!inner(property_id)')
         .eq('tenancies.property_id', id);
+      if (profile?.role === 'tenant') {
+        inventories = (inventoriesLinked || []).filter((inventory) => !inventory.tenancy_id || tenancies.some((tenancy) => tenancy.id === inventory.tenancy_id));
+        inspections = (inspections || []).filter((inspection) => !inspection.tenancy_id || tenancies.some((tenancy) => tenancy.id === inspection.tenancy_id));
+        issues = (issues || []).filter((issue) => !issue.tenancy_id || tenancies.some((tenancy) => tenancy.id === issue.tenancy_id));
+        compliance = (compliance || []);
+        contracts = (contracts || []).filter((contract) => tenancies.some((tenancy) => tenancy.id === contract.tenancy_id));
+      }
       return json({ property, tenancies: tenancies || [], inventories: inventories || [], inspections: inspections || [], issues: issues || [], compliance: compliance || [], contracts: contracts || [] });
     }
 
@@ -1969,46 +2027,89 @@ async function handle(request, { params }) {
     // ===== MESSAGES =====
     if (path === 'messages' && method === 'GET') {
       const url = new URL(request.url);
-      const propertyId = url.searchParams.get('property_id');
-      let query = admin.from('messages').select('*, sender:sender_id(id, name, email), recipient:recipient_id(id, name, email)').order('created_at', { ascending: true });
+      const tenancyId = url.searchParams.get('tenancy_id');
+      if (!tenancyId) return json({ error: 'tenancy_id required' }, 400);
+      let authorized = false;
       if (profile?.role === 'landlord') {
-        const propertyIds = await getUserPropertyIds(admin, user.id);
-        if (propertyIds.length === 0) return json({ messages: [] });
-        query = query.in('property_id', propertyIds);
+        const { data: tenancy } = await admin.from('tenancies').select('id').eq('id', tenancyId).eq('landlord_id', user.id).maybeSingle();
+        authorized = !!tenancy;
       } else {
-        const propertyIds = await getTenantPropertyIds(admin, user.id);
-        if (propertyIds.length === 0) return json({ messages: [] });
-        query = query.in('property_id', propertyIds).or(`sender_id.eq.${user.id},recipient_id.eq.${user.id}`);
+        const { data: occupant } = await admin.from('tenancy_occupants').select('id').eq('tenancy_id', tenancyId).eq('user_id', user.id).maybeSingle();
+        authorized = !!occupant;
       }
-      if (propertyId) {
-        if (profile?.role === 'landlord') {
-          if (!(await getUserPropertyIds(admin, user.id)).includes(propertyId)) return json({ error: 'Not authorized' }, 403);
-        } else if (!(await getTenantPropertyIds(admin, user.id)).includes(propertyId)) {
-          return json({ error: 'Not authorized' }, 403);
-        }
-        query = query.eq('property_id', propertyId);
-      }
+      if (!authorized) return json({ error: 'Not authorized for this tenancy' }, 403);
+      const query = admin
+        .from('messages')
+        .select('*, sender:sender_id(id, name, email), recipient:recipient_id(id, name, email)')
+        .eq('tenancy_id', tenancyId)
+        .order('created_at', { ascending: true });
       const { data, error } = await query;
       if (error) return json({ error: error.message }, 500);
+      await admin
+        .from('messages')
+        .update({ read_at: new Date().toISOString(), updated_at: new Date().toISOString() })
+        .eq('tenancy_id', tenancyId)
+        .eq('recipient_id', user.id)
+        .is('read_at', null);
       return json({ messages: data });
+    }
+
+    const messageMatch = path.match(/^messages\/([^/]+)$/);
+    if (messageMatch && method === 'PATCH') {
+      const messageId = messageMatch[1];
+      const body = await request.json();
+      const { data: existing } = await admin.from('messages').select('id, recipient_id').eq('id', messageId).maybeSingle();
+      if (!existing || existing.recipient_id !== user.id) return json({ error: 'Not authorized to update this message' }, 403);
+      const updates = body.read === true
+        ? { read_at: new Date().toISOString(), updated_at: new Date().toISOString() }
+        : body.read === false
+          ? { read_at: null, updated_at: new Date().toISOString() }
+          : {};
+      const { data, error } = await admin.from('messages').update(updates).eq('id', messageId).select().single();
+      if (error) return json({ error: error.message }, 400);
+      return json({ message: data });
     }
 
     if (path === 'messages' && method === 'POST') {
       const body = await request.json();
-      const { property_id, tenancy_id, recipient_id, content } = body;
-      if (!content) return json({ error: 'content required' }, 400);
-      if (property_id) {
-        const allowed = profile?.role === 'landlord'
-          ? (await getUserPropertyIds(admin, user.id)).includes(property_id)
-          : (await getTenantPropertyIds(admin, user.id)).includes(property_id);
-        if (!allowed) return json({ error: 'Not authorized for this property' }, 403);
+      const { tenancy_id, recipient_id, content, attachment_urls = [], maintenance_request_id = null, inspection_id = null } = body;
+      if (!tenancy_id || !content) return json({ error: 'tenancy_id and content required' }, 400);
+      const { data: tenancy } = await admin
+        .from('tenancies')
+        .select('id, property_id, landlord_id, tenant_id')
+        .eq('id', tenancy_id)
+        .maybeSingle();
+      if (!tenancy) return json({ error: 'Tenancy not found' }, 404);
+      let authorizedRecipient = false;
+      if (profile?.role === 'landlord') {
+        authorizedRecipient = tenancy.landlord_id === user.id;
+      } else {
+        const { data: occupant } = await admin.from('tenancy_occupants').select('id').eq('tenancy_id', tenancy_id).eq('user_id', user.id).maybeSingle();
+        authorizedRecipient = !!occupant;
       }
+      if (!authorizedRecipient) return json({ error: 'Not authorized for this tenancy' }, 403);
+
+      const resolvedRecipient = recipient_id || (profile?.role === 'landlord'
+        ? tenancy.tenant_id
+        : tenancy.landlord_id);
+      if (!resolvedRecipient) return json({ error: 'Conversation recipient could not be identified' }, 400);
+      const validRecipient = profile?.role === 'landlord'
+        ? await admin.from('tenancy_occupants').select('id').eq('tenancy_id', tenancy_id).eq('user_id', resolvedRecipient).maybeSingle()
+        : resolvedRecipient === tenancy.landlord_id
+          ? { data: { id: resolvedRecipient } }
+          : { data: null };
+      if (!validRecipient.data) return json({ error: 'Recipient is not associated with this tenancy' }, 403);
+
       const { data, error } = await admin.from('messages').insert({
-        property_id: property_id || null,
-        tenancy_id: tenancy_id || null,
+        property_id: tenancy.property_id,
+        tenancy_id,
         sender_id: user.id,
-        recipient_id: recipient_id || null,
+        recipient_id: resolvedRecipient,
         content,
+        conversation_key: tenancy_id,
+        attachment_urls: Array.isArray(attachment_urls) ? attachment_urls : [],
+        maintenance_request_id,
+        inspection_id,
       }).select().single();
       if (error) return json({ error: error.message }, 400);
       return json({ message: data }, 201);
@@ -2173,7 +2274,10 @@ async function handle(request, { params }) {
       } else {
         const propertyIds = await getTenantPropertyIds(admin, user.id);
         if (propertyIds.length === 0) return json({ documents: [] });
-        query = query.in('property_id', propertyIds);
+        const { data: occupancy } = await admin.from('tenancy_occupants').select('tenancy_id').eq('user_id', user.id);
+        const tenancyIds = [...new Set((occupancy?.map((item) => item.tenancy_id) || []).filter(Boolean))];
+        if (tenancyIds.length === 0) return json({ documents: [] });
+        query = query.in('property_id', propertyIds).or(`shared_with_tenant.eq.true,tenancy_id.in.(${tenancyIds.join(',')})`);
       }
       const { data, error } = await query;
       if (error) return json({ error: error.message }, 500);
@@ -2182,7 +2286,7 @@ async function handle(request, { params }) {
 
     if (path === 'documents' && method === 'POST') {
       const body = await request.json();
-      const { name, document_type, property_id, tenancy_id, file_url, file_path, description } = body;
+      const { name, document_type, property_id, tenancy_id, file_url, file_path, description, shared_with_tenant = false } = body;
       if (!name) return json({ error: 'name required' }, 400);
       if (property_id) {
         const allowed = profile?.role === 'landlord'
@@ -2199,6 +2303,9 @@ async function handle(request, { params }) {
         file_url: file_url || null,
         file_path: file_path || null,
         description: description || null,
+        shared_with_tenant: profile?.role === 'landlord' ? !!shared_with_tenant : false,
+        shared_at: profile?.role === 'landlord' && shared_with_tenant ? new Date().toISOString() : null,
+        shared_by: profile?.role === 'landlord' && shared_with_tenant ? user.id : null,
       }).select().single();
       if (error) return json({ error: error.message }, 400);
       return json({ document: data }, 201);

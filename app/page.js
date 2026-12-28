@@ -1711,6 +1711,52 @@ function IssuesTab({ properties, profile }) {
   );
 }
 
+function TenantPersonalDashboard({ api }) {
+  const [summary, setSummary] = useState(null);
+  const [loading, setLoading] = useState(true);
+  useEffect(() => {
+    (async () => {
+      try { const result = await api('tenant/dashboard'); setSummary(result); }
+      catch (error) { toast.error(error.message); }
+      finally { setLoading(false); }
+    })();
+  }, [api]);
+  if (loading) return <div className="flex justify-center py-12"><Loader2 className="h-5 w-5 animate-spin"/></div>;
+  if (!summary?.tenancy) return <Card><CardContent className="py-12 text-center text-slate-500">No active tenancy is linked to this account.</CardContent></Card>;
+  return <div className="grid gap-4 md:grid-cols-2">
+    <Card><CardHeader><CardTitle>{summary.tenant.name}</CardTitle><CardDescription>My personal tenancy dashboard</CardDescription></CardHeader><CardContent className="space-y-2 text-sm">
+      <div><strong>Property:</strong> {summary.property?.name || summary.property?.address_line1}</div>
+      <div><strong>Address:</strong> {[summary.property?.address_line1, summary.property?.city, summary.property?.postcode].filter(Boolean).join(', ')}</div>
+      <div><strong>Landlord:</strong> {summary.landlord?.name || 'Not provided'}</div>
+      {summary.landlord?.phone && <div><strong>Phone:</strong> {summary.landlord.phone}</div>}
+      {summary.room && <div><strong>Assigned room/unit:</strong> {summary.room.name}</div>}
+      <div><strong>Tenancy:</strong> {summary.tenancy.status || 'active'}</div>
+      <div><strong>Dates:</strong> {summary.tenancy.start_date || 'Not set'} – {summary.tenancy.end_date || 'Open'}</div>
+    </CardContent></Card>
+    <Card><CardHeader><CardTitle>My activity</CardTitle></CardHeader><CardContent className="space-y-2 text-sm">
+      <div>Unread messages: {summary.unread_messages}</div>
+      <div>Unread notifications: {summary.unread_notifications}</div>
+      <div>Open maintenance requests: {summary.maintenance.length}</div>
+      <div>Upcoming inspections: {summary.inspections.length}</div>
+    </CardContent></Card>
+  </div>;
+}
+
+function InspectionsTab({ api }) {
+  const [inspections, setInspections] = useState([]);
+  const [loading, setLoading] = useState(true);
+  useEffect(() => {
+    (async () => {
+      try { const result = await api('inspections'); setInspections(result.inspections || []); }
+      catch (error) { toast.error(error.message); }
+      finally { setLoading(false); }
+    })();
+  }, [api]);
+  return <Card><CardHeader><CardTitle>Inspections</CardTitle></CardHeader><CardContent>
+    {loading ? <Loader2 className="h-5 w-5 animate-spin"/> : inspections.length === 0 ? <p className="text-sm text-slate-500">No inspections.</p> : <div className="space-y-2">{inspections.map((inspection) => <div key={inspection.id} className="rounded-lg border p-3 text-sm"><div className="font-medium">{inspection.title || 'Property inspection'}</div><div className="text-xs text-slate-500">{inspection.scheduled_at ? new Date(inspection.scheduled_at).toLocaleString() : 'No schedule'} · {inspection.status}</div></div>)}</div>}
+  </CardContent></Card>;
+}
+
 function RentLedgerTab({ api }) {
   const [ledger, setLedger] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -2054,45 +2100,56 @@ function PaymentsTab({ api, profile, properties }) {
 }
 
 function ChatTab({ api, profile, properties }) {
-  const [selectedPropertyId, setSelectedPropertyId] = useState(properties[0]?.id || '');
+  const [tenancies, setTenancies] = useState([]);
+  const [selectedTenancyId, setSelectedTenancyId] = useState('');
+
   const [messages, setMessages] = useState([]);
   const [loading, setLoading] = useState(true);
   const [sending, setSending] = useState(false);
   const [input, setInput] = useState('');
 
-  const activeProperty = properties.find((property) => property.id === selectedPropertyId);
-
   useEffect(() => {
-    if (!selectedPropertyId && properties.length) {
-      setSelectedPropertyId(properties[0].id);
-    }
-  }, [properties, selectedPropertyId]);
+    (async () => {
+      try {
+        const propertyIds = properties.map((property) => property.id);
+        for (const propertyId of propertyIds) {
+          const result = await api(`properties/${propertyId}`);
+          for (const tenancy of result.tenancies || []) {
+            setTenancies((current) => current.some((item) => item.id === tenancy.id) ? current : [...current, { ...tenancy, property_name: result.property?.name || result.property?.address_line1 }]);
+          }
+        }
+      } catch (error) { toast.error(error.message); }
+    })();
+  }, [api, properties]);
+  useEffect(() => {
+    if (!selectedTenancyId && tenancies.length) setSelectedTenancyId(tenancies[0].id);
+  }, [tenancies, selectedTenancyId]);
 
   const loadMessages = useCallback(async () => {
-    if (!selectedPropertyId) {
+    if (!selectedTenancyId) {
       setMessages([]);
       setLoading(false);
       return;
     }
     setLoading(true);
     try {
-      const result = await api(`messages?property_id=${encodeURIComponent(selectedPropertyId)}`);
+      const result = await api(`messages?tenancy_id=${encodeURIComponent(selectedTenancyId)}`);
       setMessages((result.messages || []).sort((a, b) => new Date(a.created_at) - new Date(b.created_at)));
     } catch (err) {
       toast.error(err.message);
     } finally {
       setLoading(false);
     }
-  }, [api, selectedPropertyId]);
+  }, [api, selectedTenancyId]);
 
   useEffect(() => {
     loadMessages();
   }, [loadMessages]);
 
   useEffect(() => {
-    if (!selectedPropertyId) return;
-    const channel = supabase.channel(`chat-messages-${selectedPropertyId}`)
-      .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'messages', filter: `property_id=eq.${selectedPropertyId}` }, (payload) => {
+    if (!selectedTenancyId) return;
+    const channel = supabase.channel(`chat-messages-${selectedTenancyId}`)
+      .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'messages', filter: `tenancy_id=eq.${selectedTenancyId}` }, (payload) => {
         setMessages((prev) => {
           if (prev.some((message) => message.id === payload.new.id)) return prev;
           return [...prev, payload.new];
@@ -2103,11 +2160,11 @@ function ChatTab({ api, profile, properties }) {
     return () => {
       supabase.removeChannel(channel);
     };
-  }, [selectedPropertyId]);
+  }, [selectedTenancyId]);
 
   async function sendMessage() {
-    if (!selectedPropertyId) {
-      toast.error('Select a property before sending a message');
+    if (!selectedTenancyId) {
+      toast.error('Select a tenancy before sending a message');
       return;
     }
     if (!input.trim()) {
@@ -2116,7 +2173,7 @@ function ChatTab({ api, profile, properties }) {
     }
     setSending(true);
     try {
-      await api('messages', { method: 'POST', body: JSON.stringify({ property_id: selectedPropertyId, content: input.trim() }) });
+      await api('messages', { method: 'POST', body: JSON.stringify({ tenancy_id: selectedTenancyId, content: input.trim() }) });
       setInput('');
     } catch (err) {
       toast.error(err.message);
@@ -2134,28 +2191,27 @@ function ChatTab({ api, profile, properties }) {
       <CardContent className="flex-1 min-h-0 flex flex-col gap-4 overflow-hidden">
         <div className="grid gap-4 mb-6 flex-shrink-0">
           <div>
-            <Label>Property</Label>
-            <Select value={selectedPropertyId} onValueChange={(value) => setSelectedPropertyId(value)}>
-              <SelectTrigger><SelectValue placeholder="Select property" /></SelectTrigger>
+            <Label>Tenancy</Label>
+            <Select value={selectedTenancyId} onValueChange={(value) => setSelectedTenancyId(value)}>
+              <SelectTrigger><SelectValue placeholder="Select tenancy" /></SelectTrigger>
               <SelectContent>
-                {properties.map((property) => (
-                  <SelectItem key={property.id} value={property.id}>{property.address_line1}</SelectItem>
+                {tenancies.map((tenancy) => (
+                  <SelectItem key={tenancy.id} value={tenancy.id}>{tenancy.property_name || 'Property'} · {tenancy.scope === 'room' ? 'Room tenancy' : 'Whole property'}</SelectItem>
                 ))}
               </SelectContent>
             </Select>
           </div>
         </div>
 
-        {!selectedPropertyId ? (
-          <div className="text-center py-8 text-slate-500">Select a property to start the chat.</div>
+        {!selectedTenancyId ? (
+          <div className="text-center py-8 text-slate-500">Select a tenancy to start the chat.</div>
         ) : loading ? (
           <div className="text-center py-8 text-slate-500"><Loader2 className="inline-block h-5 w-5 animate-spin mr-2"/>Loading messages...</div>
         ) : (
           <div className="flex-1 min-h-0 flex flex-col gap-4 overflow-hidden">
             <div className="rounded-2xl border border-slate-200 bg-slate-50 p-4 flex-shrink-0">
-              <div className="text-sm text-slate-500">Chat for</div>
-              <div className="font-semibold text-slate-900">{activeProperty?.address_line1 || 'Selected property'}</div>
-              {activeProperty?.postcode ? <div className="text-xs text-slate-500">{activeProperty.postcode}</div> : null}
+              <div className="text-sm text-slate-500">Private tenancy conversation</div>
+              <div className="font-semibold text-slate-900">{tenancies.find((tenancy) => tenancy.id === selectedTenancyId)?.property_name || 'Selected tenancy'}</div>
             </div>
 
             <div className="flex-1 min-h-0 overflow-y-auto space-y-3 px-2 pb-2">
@@ -2309,38 +2365,46 @@ function Dashboard({ user, profile, onSignOut, loc, updateLoc }) {
           )}
         </div>
 
-        <div className="grid grid-cols-2 md:grid-cols-4 gap-3 mb-6">
+        {profile?.role === 'landlord' && <div className="grid grid-cols-2 md:grid-cols-4 gap-3 mb-6">
           <StatCard icon={Building2} label={t('properties', lang)} value={stats.properties} color="bg-blue-100 text-brand-600"/>
           <StatCard icon={Home} label={t('activeTenancies', lang)} value={stats.tenancies} color="bg-indigo-100 text-indigo-600"/>
           <StatCard icon={Wrench} label={t('openIssues', lang)} value={stats.openIssues} color="bg-emerald-100 text-emerald-600"/>
           <StatCard icon={ShieldCheck} label={t('expiringIn60', lang)} value={stats.expiringCompliance} color="bg-rose-100 text-rose-600"/>
-        </div>
+        </div>}
 
-        <Tabs defaultValue="properties">
+        <Tabs defaultValue={profile?.role === 'landlord' ? 'properties' : 'tenant-dashboard'}>
           <TabsList className="mb-6 flex-wrap h-auto">
-            <TabsTrigger value="properties"><Home className="h-4 w-4 mr-2"/>{t('properties', lang)}</TabsTrigger>
-            <TabsTrigger value="profile"><Mail className="h-4 w-4 mr-2"/>Profile</TabsTrigger>
-            <TabsTrigger value="documents"><FileText className="h-4 w-4 mr-2"/>Documents</TabsTrigger>
-            <TabsTrigger value="maintenance"><Wrench className="h-4 w-4 mr-2"/>Maintenance</TabsTrigger>
-            <TabsTrigger value="receipts"><CheckCircle2 className="h-4 w-4 mr-2"/>Receipts</TabsTrigger>
-            {profile?.role === 'landlord' && <TabsTrigger value="inventory"><Camera className="h-4 w-4 mr-2"/>{t('aiInventory', lang)}</TabsTrigger>}
-            {profile?.role === 'landlord' && <TabsTrigger value="contract"><FileText className="h-4 w-4 mr-2"/>{t('aiContract', lang)}</TabsTrigger>}
-            {profile?.role === 'landlord' && <TabsTrigger value="damage"><ScanSearch className="h-4 w-4 mr-2"/>{t('aiDamage', lang)}</TabsTrigger>}
-            {profile?.role === 'landlord' && <TabsTrigger value="rent"><TrendingUp className="h-4 w-4 mr-2"/>{t('aiRent', lang)}</TabsTrigger>}
-            {profile?.role === 'landlord' && <TabsTrigger value="copilot"><Bot className="h-4 w-4 mr-2"/>{t('aiCopilot', lang)}</TabsTrigger>}
-            {profile?.role === 'landlord' && <TabsTrigger value="disputes"><Sparkles className="h-4 w-4 mr-2"/>Disputes</TabsTrigger>}
-            {profile?.role === 'landlord' && <TabsTrigger value="applications"><FileText className="h-4 w-4 mr-2"/>Applications</TabsTrigger>}
-            {profile?.role === 'landlord' && <TabsTrigger value="links"><ScanSearch className="h-4 w-4 mr-2"/>Saved links</TabsTrigger>}
-            {profile?.role === 'landlord' && <TabsTrigger value="gallery"><Camera className="h-4 w-4 mr-2"/>Gallery</TabsTrigger>}
-            {profile?.role === 'landlord' && <TabsTrigger value="payments"><Calendar className="h-4 w-4 mr-2"/>Payments</TabsTrigger>}
-            <TabsTrigger value="chat"><MessageSquare className="h-4 w-4 mr-2"/>Chat</TabsTrigger>
-            <TabsTrigger value="notifications"><Bell className="h-4 w-4 mr-2"/>Notifications</TabsTrigger>
-            <TabsTrigger value="rent-ledger"><Calendar className="h-4 w-4 mr-2"/>Rent ledger</TabsTrigger>
-            <TabsTrigger value="issues"><Wrench className="h-4 w-4 mr-2"/>{t('issues', lang)}</TabsTrigger>
-            {profile?.role === 'landlord' && <TabsTrigger value="audit"><ShieldCheck className="h-4 w-4 mr-2"/>{t('audit', lang) || 'Audit'}</TabsTrigger>}
-            {profile?.role === 'landlord' && <TabsTrigger value="compliance"><ShieldCheck className="h-4 w-4 mr-2"/>{t('compliance', lang)}</TabsTrigger>}
+            {profile?.role === 'landlord' ? (
+              <>
+                <TabsTrigger value="properties"><Home className="h-4 w-4 mr-2"/>Dashboard</TabsTrigger>
+                <TabsTrigger value="properties"><Building2 className="h-4 w-4 mr-2"/>Properties</TabsTrigger>
+                <TabsTrigger value="tenancies"><FileText className="h-4 w-4 mr-2"/>Tenancies</TabsTrigger>
+                <TabsTrigger value="profile"><Mail className="h-4 w-4 mr-2"/>Tenants</TabsTrigger>
+                <TabsTrigger value="rent-ledger"><Calendar className="h-4 w-4 mr-2"/>Rent &amp; Payments</TabsTrigger>
+                <TabsTrigger value="inspections"><Camera className="h-4 w-4 mr-2"/>Inspections</TabsTrigger>
+                <TabsTrigger value="maintenance"><Wrench className="h-4 w-4 mr-2"/>Maintenance</TabsTrigger>
+                <TabsTrigger value="documents"><FileText className="h-4 w-4 mr-2"/>Documents</TabsTrigger>
+                <TabsTrigger value="compliance"><ShieldCheck className="h-4 w-4 mr-2"/>Compliance</TabsTrigger>
+                <TabsTrigger value="inventory"><Bot className="h-4 w-4 mr-2"/>AI Tools</TabsTrigger>
+                <TabsTrigger value="chat"><MessageSquare className="h-4 w-4 mr-2"/>Messages</TabsTrigger>
+                <TabsTrigger value="notifications"><Bell className="h-4 w-4 mr-2"/>Notifications</TabsTrigger>
+                <TabsTrigger value="profile"><Mail className="h-4 w-4 mr-2"/>Settings</TabsTrigger>
+              </>
+            ) : (
+              <>
+                <TabsTrigger value="tenant-dashboard"><Home className="h-4 w-4 mr-2"/>My Dashboard</TabsTrigger>
+                <TabsTrigger value="properties"><Building2 className="h-4 w-4 mr-2"/>My Property</TabsTrigger>
+                <TabsTrigger value="tenant-tenancy"><FileText className="h-4 w-4 mr-2"/>My Tenancy</TabsTrigger>
+                <TabsTrigger value="documents"><FileText className="h-4 w-4 mr-2"/>My Documents</TabsTrigger>
+                <TabsTrigger value="chat"><MessageSquare className="h-4 w-4 mr-2"/>Messages</TabsTrigger>
+                <TabsTrigger value="maintenance"><Wrench className="h-4 w-4 mr-2"/>Maintenance</TabsTrigger>
+                <TabsTrigger value="inspections"><Camera className="h-4 w-4 mr-2"/>Inspections</TabsTrigger>
+                <TabsTrigger value="rent-ledger"><Calendar className="h-4 w-4 mr-2"/>My Rent</TabsTrigger>
+                <TabsTrigger value="notifications"><Bell className="h-4 w-4 mr-2"/>Notifications</TabsTrigger>
+                <TabsTrigger value="profile"><Mail className="h-4 w-4 mr-2"/>My Profile</TabsTrigger>
+              </>
+            )}
           </TabsList>
-
           <TabsContent value="properties">
             <div className="flex items-center justify-between mb-4">
               <h2 className="text-lg font-semibold">{t('properties', lang)}</h2>
@@ -2352,19 +2416,12 @@ function Dashboard({ user, profile, onSignOut, loc, updateLoc }) {
                 </div>
               )}
             </div>
-            {loading ? (
-              <div className="flex items-center justify-center py-12 text-slate-500"><Loader2 className="h-5 w-5 animate-spin mr-2"/>Loading...</div>
-            ) : properties.length === 0 ? (
-              <Card><CardContent className="py-12 text-center text-slate-500">
-                <Building2 className="h-12 w-12 mx-auto mb-3 text-slate-300"/>
-                <p>{profile?.role === 'landlord' ? 'No properties yet. Add your first one above.' : 'You have no tenancies yet. Ask your landlord to add you.'}</p>
-              </CardContent></Card>
-            ) : (
-              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-                {properties.map(p => <PropertyCard key={p.id} property={p} onChanged={loadAll} loc={loc} profile={profile}/>)}
-              </div>
-            )}
-          </TabsContent>
+{t('aiDamage', lang)}</TabsTrigger>}
+{t('aiRent', lang)}</TabsTrigger>}
+{t('aiCopilot', lang)}</TabsTrigger>}
+{t('issues', lang)}</TabsTrigger>
+{t('audit', lang) || 'Audit'}</TabsTrigger>}
+{t('compliance', lang)}</TabsTrigger>}
 
           <TabsContent value="inventory"><AIInventoryTool properties={properties} loc={loc}/></TabsContent>
           <TabsContent value="contract"><AIContractTool properties={properties}/></TabsContent>
@@ -2379,6 +2436,9 @@ function Dashboard({ user, profile, onSignOut, loc, updateLoc }) {
           <TabsContent value="receipts"><ReceiptsTab api={api} profile={profile} /></TabsContent>
           <TabsContent value="chat"><ChatTab api={api} profile={profile} properties={properties} /></TabsContent>
           <TabsContent value="notifications"><NotificationsTab api={api}/></TabsContent>
+          <TabsContent value="tenant-dashboard"><TenantPersonalDashboard api={api}/></TabsContent>
+          <TabsContent value="tenant-tenancy"><TenantPersonalDashboard api={api}/></TabsContent>
+          <TabsContent value="inspections"><InspectionsTab api={api}/></TabsContent>
           <TabsContent value="rent-ledger"><RentLedgerTab api={api}/></TabsContent>
           <TabsContent value="documents"><DocumentsTab api={api} profile={profile} properties={properties} /></TabsContent>
           <TabsContent value="maintenance"><MaintenanceTab api={api} profile={profile} properties={properties} /></TabsContent>
@@ -2422,6 +2482,7 @@ function DocumentsTab({ api, profile, properties }) {
     tenancy_id: '',
     description: '',
     raw_text: '',
+    shared_with_tenant: false,
   });
   const [file, setFile] = useState(null);
   const [saving, setSaving] = useState(false);
@@ -2459,7 +2520,7 @@ function DocumentsTab({ api, profile, properties }) {
       });
       toast.success('Document uploaded successfully');
       setFile(null);
-      setForm({ name: '', document_type: 'id_card', property_id: '', tenancy_id: '', description: '', raw_text: '' });
+      setForm({ name: '', document_type: 'id_card', property_id: '', tenancy_id: '', description: '', raw_text: '', shared_with_tenant: false });
       setMetadata(null);
       loadDocuments();
     } catch (err) {
@@ -2538,6 +2599,7 @@ function DocumentsTab({ api, profile, properties }) {
           <Label>Description or pasted text</Label>
           <Textarea rows={4} value={form.description} onChange={(e) => setForm({ ...form, description: e.target.value })} placeholder="Optional notes about the document" />
         </div>
+        {profile?.role === 'landlord' && <label className="flex items-start gap-2 text-sm"><input type="checkbox" checked={form.shared_with_tenant} onChange={(event) => setForm({ ...form, shared_with_tenant: event.target.checked })}/><span>Share this document with the associated tenant</span></label>}
         <div>
           <Label>Raw text for AI extraction</Label>
           <Textarea rows={3} value={form.raw_text} onChange={(e) => setForm({ ...form, raw_text: e.target.value })} placeholder="Paste receipt content, ID text or income proof text" />
