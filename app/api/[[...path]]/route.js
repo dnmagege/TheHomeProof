@@ -1469,8 +1469,22 @@ async function handle(request, { params }) {
     if (path === 'tenancies' && method === 'POST') {
       if (profile?.role !== 'landlord') return json({ error: 'Only landlords can create tenancies' }, 403);
       const body = await request.json();
-      const { data: ownedProperty } = await admin.from('properties').select('id').eq('id', body.property_id).eq('landlord_id', user.id).maybeSingle();
-      if (!ownedProperty) return json({ error: 'Property not found or not authorized' }, 403);
+      const rawScope = String(body.scope || 'standalone');
+      const scope = rawScope === 'whole_property' ? 'standalone' : rawScope;
+      const allowedScopes = ['standalone', 'flat_unit', 'building', 'room'];
+      if (!allowedScopes.includes(scope)) return json({ error: 'Invalid tenancy scope' }, 400);
+
+      if (scope === 'building') {
+        if (!body.building_id) return json({ error: 'building_id required for a whole-building tenancy' }, 400);
+        const { data: ownedBuilding } = await admin.from('buildings').select('id').eq('id', body.building_id).eq('landlord_id', user.id).maybeSingle();
+        if (!ownedBuilding) return json({ error: 'Building not found or not authorized' }, 403);
+      } else {
+        if (!body.property_id) return json({ error: 'property_id required for this tenancy scope' }, 400);
+        const { data: ownedProperty } = await admin.from('properties').select('id, building_id').eq('id', body.property_id).eq('landlord_id', user.id).maybeSingle();
+        if (!ownedProperty) return json({ error: 'Property not found or not authorized' }, 403);
+        if (scope === 'flat_unit' && !ownedProperty.building_id) return json({ error: 'This property is not configured as an individual flat/unit' }, 400);
+        if (scope === 'standalone' && ownedProperty.building_id) return json({ error: 'Use the individual flat/unit scope for a property inside a building' }, 400);
+      }
 
       const tenants = Array.isArray(body.tenants) && body.tenants.length
         ? body.tenants
@@ -1495,25 +1509,42 @@ async function handle(request, { params }) {
 
       const leadTenant = normalizedTenants.find((tenant) => tenant.is_lead);
       const { data: leadProfile } = await admin.from('profiles').select('id').eq('email', leadTenant.email).maybeSingle();
-      const scope = body.scope === 'room' ? 'room' : 'whole_property';
       const roomIds = scope === 'room'
         ? [...new Set((Array.isArray(body.room_ids) ? body.room_ids : []).map((id) => String(id)).filter(Boolean))]
         : [];
 
-      const { data: activeConflicts } = await admin
-        .from('tenancies')
-        .select('id, scope')
-        .eq('property_id', body.property_id)
-        .eq('status', 'active')
-        .or('end_date.is.null,end_date.gte.' + new Date().toISOString().slice(0, 10));
-      if (scope === 'whole_property' && (activeConflicts || []).some((tenancy) => tenancy.scope === 'room')) {
-        return json({ error: 'An active room tenancy exists for this property' }, 409);
+      let activeConflicts = [];
+      if (scope === 'building') {
+        const { data: buildingTenancies } = await admin
+          .from('tenancies')
+          .select('id, scope')
+          .eq('building_id', body.building_id)
+          .eq('status', 'active')
+          .or('end_date.is.null,end_date.gte.' + new Date().toISOString().slice(0, 10));
+        activeConflicts = buildingTenancies || [];
+      } else {
+        const { data: propertyTenancies } = await admin
+          .from('tenancies')
+          .select('id, scope')
+          .eq('property_id', body.property_id)
+          .eq('status', 'active')
+          .or('end_date.is.null,end_date.gte.' + new Date().toISOString().slice(0, 10));
+        activeConflicts = propertyTenancies || [];
       }
-      if (scope === 'whole_property' && (activeConflicts || []).some((tenancy) => tenancy.scope === 'whole_property')) {
-        return json({ error: 'An active whole-property tenancy already exists' }, 409);
+
+      if (scope === 'standalone' || scope === 'flat_unit') {
+        if (activeConflicts.some((tenancy) => ['standalone', 'flat_unit', 'building', 'whole_property'].includes(tenancy.scope))) {
+          return json({ error: 'An active whole-property or building tenancy exists for this property' }, 409);
+        }
+        if (activeConflicts.some((tenancy) => tenancy.scope === 'room')) {
+          return json({ error: 'An active room tenancy exists for this property' }, 409);
+        }
       }
-      if (scope === 'room' && (activeConflicts || []).some((tenancy) => tenancy.scope === 'whole_property')) {
-        return json({ error: 'An active whole-property tenancy exists for this property' }, 409);
+      if (scope === 'building' && activeConflicts.length) {
+        return json({ error: 'An active tenancy already exists for this building' }, 409);
+      }
+      if (scope === 'room' && activeConflicts.some((tenancy) => ['standalone', 'flat_unit', 'building', 'whole_property'].includes(tenancy.scope))) {
+        return json({ error: 'An active property-level tenancy exists for this property' }, 409);
       }
 
       if (scope === 'room' && roomIds.length === 0) return json({ error: 'At least one room is required for a room-based tenancy' }, 400);
@@ -1530,7 +1561,8 @@ async function handle(request, { params }) {
       }
 
       const { data: tenancy, error } = await admin.from('tenancies').insert({
-        property_id: body.property_id,
+        property_id: scope === 'building' ? null : body.property_id,
+        building_id: scope === 'building' || scope === 'flat_unit' ? body.building_id : null,
         landlord_id: user.id,
         tenant_id: leadProfile?.id || null,
         tenant_email: leadTenant.email,
@@ -1912,7 +1944,11 @@ async function handle(request, { params }) {
         updates.status = body.status;
       }
       if (body.end_date !== undefined) updates.end_date = body.end_date || null;
-      if (body.scope !== undefined) updates.scope = body.scope;
+      if (body.scope !== undefined) {
+        const allowedScopes = ['standalone', 'flat_unit', 'building', 'room', 'whole_property'];
+        if (!allowedScopes.includes(body.scope)) return json({ error: 'Invalid tenancy scope' }, 400);
+        updates.scope = body.scope === 'whole_property' ? 'standalone' : body.scope;
+      }
       if (body.tenancy_type !== undefined) updates.tenancy_type = body.tenancy_type;
       if (body.rent_amount !== undefined) {
         updates.rent_amount = body.rent_amount;

@@ -1050,11 +1050,11 @@ function DamageResult({ data }) {
   );
 }
 
-function TenancyDialog({ propertyId, onCreated }) {
+function TenancyDialog({ propertyId, buildingId, onCreated }) {
   const [open, setOpen] = useState(false);
   const [form, setForm] = useState({ start_date: '', end_date: '', rent_amount: '', rent_frequency: 'monthly', deposit_amount: '' });
   const [tenants, setTenants] = useState([{ first_name: '', last_name: '', email: '', is_lead: true }]);
-  const [scope, setScope] = useState('whole_property');
+  const [scope, setScope] = useState(buildingId ? 'flat_unit' : 'standalone');
   const [rooms, setRooms] = useState([]);
   const [roomIds, setRoomIds] = useState([]);
   const [loading, setLoading] = useState(false);
@@ -1083,7 +1083,7 @@ function TenancyDialog({ propertyId, onCreated }) {
   async function submit() {
     setLoading(true);
     try {
-      const result = await api('tenancies', { method: 'POST', body: JSON.stringify({ ...form, tenants, scope, room_ids: scope === 'room' ? roomIds : [], property_id: propertyId, rent_amount: parseFloat(form.rent_amount)||null, deposit_amount: parseFloat(form.deposit_amount)||null }) });
+      const result = await api('tenancies', { method: 'POST', body: JSON.stringify({ ...form, tenants, scope, room_ids: scope === 'room' ? roomIds : [], property_id: scope === 'building' ? null : propertyId, building_id: scope === 'building' || scope === 'flat_unit' ? buildingId : null, rent_amount: parseFloat(form.rent_amount)||null, deposit_amount: parseFloat(form.deposit_amount)||null }) });
       toast.success('Tenancy and invitations created');
       setInvitationResults(result.invitations || []);
       if (result.warning) {
@@ -1126,7 +1126,9 @@ function TenancyDialog({ propertyId, onCreated }) {
             <Select value={scope} onValueChange={setScope}>
               <SelectTrigger><SelectValue /></SelectTrigger>
               <SelectContent>
-                <SelectItem value="whole_property">Whole property</SelectItem>
+                {!buildingId && <SelectItem value="standalone">Standalone property</SelectItem>}
+                {buildingId && <SelectItem value="flat_unit">Individual flat/unit</SelectItem>}
+                {buildingId && <SelectItem value="building">Whole building</SelectItem>}
                 <SelectItem value="room">Individual room</SelectItem>
               </SelectContent>
             </Select>
@@ -1334,7 +1336,7 @@ function PropertyCard({ property, onChanged, loc, profile }) {
         <div className="flex flex-wrap gap-2">
           {profile?.role === 'landlord' ? <PropertyEditDialog property={property} onSaved={() => { load(); onChanged(); }} /> : null}
           {profile?.role === 'landlord' ? <PropertyPhotosDialog property={property} detail={detail} onSaved={() => { load(); onChanged(); }} /> : null}
-          {profile?.role === 'landlord' ? <TenancyDialog propertyId={property.id} onCreated={()=>{load(); onChanged();}}/> : null}
+          {profile?.role === 'landlord' ? <TenancyDialog propertyId={property.id} buildingId={property.building_id} onCreated={()=>{load(); onChanged();}}/> : null}
           {profile?.role === 'landlord' ? (
             <Button variant="outline" size="sm" type="button" onClick={async () => {
               if (!confirm('Delete this property? This will remove all linked tenancies, inspections, contracts and issues.')) return;
@@ -2196,7 +2198,7 @@ function ChatTab({ api, profile, properties }) {
               <SelectTrigger><SelectValue placeholder="Select tenancy" /></SelectTrigger>
               <SelectContent>
                 {tenancies.map((tenancy) => (
-                  <SelectItem key={tenancy.id} value={tenancy.id}>{tenancy.property_name || 'Property'} · {tenancy.scope === 'room' ? 'Room tenancy' : 'Whole property'}</SelectItem>
+                  <SelectItem key={tenancy.id} value={tenancy.id}>{tenancy.property_name || 'Property'} · {tenancy.scope === 'room' ? 'Individual room' : tenancy.scope === 'flat_unit' ? 'Individual flat/unit' : tenancy.scope === 'building' ? 'Whole building' : 'Standalone property'}</SelectItem>
                 ))}
               </SelectContent>
             </Select>
