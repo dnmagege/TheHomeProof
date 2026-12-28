@@ -861,16 +861,14 @@ async function handle(request, { params }) {
       let q = admin.from('properties').select('*').order('created_at', { ascending: false });
       if (profile?.role === 'landlord') q = q.eq('landlord_id', user.id);
       else {
-        // tenants: include properties linked by tenant_id or by invited tenant_email
-        const email = user.email?.trim().toLowerCase();
-        const { data: ownedById, error: idError } = await admin.from('tenancies').select('property_id').eq('tenant_id', user.id);
-        if (idError) return json({ error: idError.message }, 500);
-        let ids = (ownedById || []).map((t) => t.property_id);
-        if (email) {
-          const { data: invitedByEmail, error: emailError } = await admin.from('tenancies').select('property_id').ilike('tenant_email', email);
-          if (emailError) return json({ error: emailError.message }, 500);
-          ids = Array.from(new Set([...(ids || []), ...(invitedByEmail || []).map((t) => t.property_id)]));
-        }
+        const { data: occupancy } = await admin
+          .from('tenancy_occupants')
+          .select('tenancy_id')
+          .eq('user_id', user.id);
+        const tenancyIds = [...new Set((occupancy || []).map((item) => item.tenancy_id).filter(Boolean))];
+        if (tenancyIds.length === 0) return json({ properties: [] });
+        const { data: tenancies } = await admin.from('tenancies').select('property_id').in('id', tenancyIds);
+        const ids = [...new Set((tenancies || []).map((item) => item.property_id).filter(Boolean))];
         if (ids.length === 0) return json({ properties: [] });
         q = q.in('id', ids);
       }
@@ -1186,6 +1184,23 @@ async function handle(request, { params }) {
 
       const leadTenant = normalizedTenants.find((tenant) => tenant.is_lead);
       const { data: leadProfile } = await admin.from('profiles').select('id').eq('email', leadTenant.email).maybeSingle();
+      const scope = body.scope === 'room' ? 'room' : 'whole_property';
+      const roomIds = scope === 'room'
+        ? [...new Set((Array.isArray(body.room_ids) ? body.room_ids : []).map((id) => String(id)).filter(Boolean))]
+        : [];
+      if (scope === 'room' && roomIds.length === 0) return json({ error: 'At least one room is required for a room-based tenancy' }, 400);
+
+      if (scope === 'room') {
+        const { data: rooms } = await admin.from('rooms').select('id, property_id, status').in('id', roomIds);
+        if (!rooms || rooms.length !== roomIds.length) return json({ error: 'One or more rooms could not be found' }, 400);
+        for (const room of rooms) {
+          if (room.property_id !== body.property_id) return json({ error: 'Room and tenancy must belong to the same property' }, 400);
+          if (room.status === 'unavailable') return json({ error: `Room ${room.id} is unavailable` }, 409);
+          const { data: activeAssignments } = await admin.from('tenancy_room_assignments').select('id').eq('room_id', room.id).is('ended_at', null).limit(1);
+          if (activeAssignments?.length) return json({ error: 'Room is already assigned to an active tenancy' }, 409);
+        }
+      }
+
       const { data: tenancy, error } = await admin.from('tenancies').insert({
         property_id: body.property_id,
         landlord_id: user.id,
@@ -1196,8 +1211,31 @@ async function handle(request, { params }) {
         rent_amount: body.rent_amount || null,
         rent_frequency: body.rent_frequency || 'monthly',
         deposit_amount: body.deposit_amount || null,
+        scope,
+        tenancy_type: body.tenancy_type || 'fixed',
+        status: 'active',
       }).select().single();
       if (error) return json({ error: error.message }, 400);
+
+      if (scope === 'room') {
+        for (const roomId of roomIds) {
+          const { error: assignmentError } = await admin.from('tenancy_room_assignments').insert({
+            tenancy_id: tenancy.id,
+            room_id: roomId,
+            assigned_at: body.start_date || new Date().toISOString(),
+            rent_amount: body.rent_amount || null,
+            created_by: user.id,
+          });
+          if (assignmentError) {
+            await admin.from('tenancies').delete().eq('id', tenancy.id).eq('landlord_id', user.id);
+            if (assignmentError.code === '23505') return json({ error: 'Room is already assigned to an active tenancy' }, 409);
+            if (/same property|cancelled|active tenancy|room/i.test(assignmentError.message || '')) {
+              return json({ error: assignmentError.message }, 409);
+            }
+            return json({ error: 'Could not assign room to tenancy' }, 400);
+          }
+        }
+      }
 
       const occupants = [];
       const invitations = [];
@@ -1328,17 +1366,115 @@ async function handle(request, { params }) {
       return json({ success: true, status: 'pending' });
     }
 
+    if (path === 'tenancy-room-assignments' && method === 'POST') {
+      if (profile?.role !== 'landlord') return json({ error: 'Only landlords can create room assignments' }, 403);
+      const body = await request.json();
+      if (!body.tenancy_id || !body.room_id) return json({ error: 'tenancy_id and room_id required' }, 400);
+      const [{ data: tenancy }, { data: room }] = await Promise.all([
+        admin.from('tenancies').select('id, landlord_id, property_id, scope, status, end_date').eq('id', body.tenancy_id).maybeSingle(),
+        admin.from('rooms').select('id, property_id, status').eq('id', body.room_id).maybeSingle(),
+      ]);
+      if (!tenancy || tenancy.landlord_id !== user.id) return json({ error: 'Tenancy not found or not authorized' }, 403);
+      if (!room) return json({ error: 'Room not found' }, 404);
+      if (room.property_id !== tenancy.property_id) return json({ error: 'Room and tenancy must belong to the same property' }, 400);
+      if (tenancy.scope !== 'room') return json({ error: 'Only room-based tenancies can receive room assignments' }, 400);
+      if (tenancy.status !== 'active') return json({ error: 'Ended or cancelled tenancies cannot receive active room assignments' }, 409);
+      if (tenancy.end_date && tenancy.end_date < new Date().toISOString().slice(0, 10)) return json({ error: 'Expired tenancies cannot receive active room assignments' }, 409);
+      if (room.status === 'unavailable') return json({ error: 'Room is unavailable' }, 409);
+
+      const { data: assignment, error } = await admin.from('tenancy_room_assignments').insert({
+        tenancy_id: body.tenancy_id,
+        room_id: body.room_id,
+        assigned_at: body.assigned_at || new Date().toISOString(),
+        ended_at: null,
+        rent_amount: body.rent_amount == null ? null : Number(body.rent_amount),
+        created_by: user.id,
+      }).select().single();
+      if (error?.code === '23505') return json({ error: 'Room is already assigned to an active tenancy' }, 409);
+      if (error) return json({ error: error.message || 'Could not create room assignment' }, 400);
+      return json({ assignment }, 201);
+    }
+
+    const roomAssignmentMatch = path.match(/^tenancy-room-assignments\/([^/]+)$/);
+    if (roomAssignmentMatch && ['PATCH', 'DELETE'].includes(method)) {
+      if (profile?.role !== 'landlord') return json({ error: 'Only landlords can manage room assignments' }, 403);
+      const assignmentId = roomAssignmentMatch[1];
+      const { data: assignment } = await admin
+        .from('tenancy_room_assignments')
+        .select('id, room_id, tenancy_id, tenancies!inner(landlord_id)')
+        .eq('id', assignmentId)
+        .maybeSingle();
+      if (!assignment) return json({ error: 'Room assignment not found' }, 404);
+      if (assignment.tenancies?.landlord_id !== user.id) return json({ error: 'Not authorized' }, 403);
+
+      if (method === 'DELETE') {
+        const endedAt = new Date().toISOString();
+        const { error } = await admin.from('tenancy_room_assignments').update({ ended_at: endedAt, updated_at: endedAt }).eq('id', assignmentId).is('ended_at', null);
+        if (error) return json({ error: error.message }, 400);
+        return json({ success: true });
+      }
+
+      const body = await request.json();
+      if (body.room_id) {
+        const { data: room } = await admin.from('rooms').select('id, property_id').eq('id', body.room_id).maybeSingle();
+        const { data: tenancy } = await admin.from('tenancies').select('property_id, status, scope, end_date').eq('id', assignment.tenancy_id).maybeSingle();
+        if (!room || !tenancy || room.property_id !== tenancy.property_id) return json({ error: 'Room and tenancy must belong to the same property' }, 400);
+        if (tenancy.scope !== 'room' || tenancy.status !== 'active') return json({ error: 'Only active room-based tenancies can be reassigned' }, 409);
+      }
+      const updates = {};
+      if (body.room_id) updates.room_id = body.room_id;
+      if (body.ended_at !== undefined) updates.ended_at = body.ended_at || null;
+      updates.updated_at = new Date().toISOString();
+      const { data: updated, error } = await admin.from('tenancy_room_assignments').update(updates).eq('id', assignmentId).select().single();
+      if (error?.code === '23505') return json({ error: 'Room is already assigned to an active tenancy' }, 409);
+      if (error) return json({ error: error.message }, 400);
+      return json({ assignment: updated });
+    }
+
     const tenancyMatch = path.match(/^tenancies\/([^/]+)$/);
+    if (tenancyMatch && method === 'PATCH') {
+      if (profile?.role !== 'landlord') return json({ error: 'Only landlords can manage tenancies' }, 403);
+      const tenancyId = tenancyMatch[1];
+      const body = await request.json();
+      const { data: existing, error: existingError } = await admin.from('tenancies').select('*').eq('id', tenancyId).maybeSingle();
+      if (existingError) return json({ error: existingError.message }, 500);
+      if (!existing) return json({ error: 'Tenancy not found' }, 404);
+      if (existing.landlord_id !== user.id) return json({ error: 'Not authorized' }, 403);
+
+      const allowedStatuses = ['draft', 'active', 'ended', 'cancelled'];
+      const updates = {};
+      if (body.status !== undefined) {
+        if (!allowedStatuses.includes(body.status)) return json({ error: 'Invalid tenancy status' }, 400);
+        updates.status = body.status;
+      }
+      if (body.end_date !== undefined) updates.end_date = body.end_date || null;
+      if (body.scope !== undefined) updates.scope = body.scope;
+      if (body.tenancy_type !== undefined) updates.tenancy_type = body.tenancy_type;
+      if (body.rent_amount !== undefined) updates.rent_amount = body.rent_amount;
+      updates.updated_at = new Date().toISOString();
+
+      const { data: updated, error: updateError } = await admin.from('tenancies').update(updates).eq('id', tenancyId).select().single();
+      if (updateError) return json({ error: updateError.message }, 400);
+
+      if (updated.status === 'ended' || updated.status === 'cancelled' || (updated.end_date && updated.end_date < new Date().toISOString().slice(0, 10))) {
+        await admin.from('tenancy_room_assignments').update({ ended_at: new Date().toISOString(), updated_at: new Date().toISOString() }).eq('tenancy_id', tenancyId).is('ended_at', null);
+      }
+      return json({ tenancy: updated });
+    }
+
     if (tenancyMatch && method === 'DELETE') {
-      if (profile?.role !== 'landlord') return json({ error: 'Only landlords can remove tenants' }, 403);
+      if (profile?.role !== 'landlord') return json({ error: 'Only landlords can manage tenancies' }, 403);
       const tenancyId = tenancyMatch[1];
       const { data: existing, error: existingError } = await admin.from('tenancies').select('landlord_id').eq('id', tenancyId).maybeSingle();
       if (existingError) return json({ error: existingError.message }, 500);
       if (!existing) return json({ error: 'Tenancy not found' }, 404);
       if (existing.landlord_id !== user.id) return json({ error: 'Not authorized' }, 403);
-      const { error: deleteError } = await admin.from('tenancies').delete().eq('id', tenancyId);
-      if (deleteError) return json({ error: deleteError.message }, 500);
-      return json({ success: true });
+
+      const endedAt = new Date().toISOString();
+      await admin.from('tenancy_room_assignments').update({ ended_at: endedAt, updated_at: endedAt }).eq('tenancy_id', tenancyId).is('ended_at', null);
+      const { data, error } = await admin.from('tenancies').update({ status: 'ended', end_date: endedAt.slice(0, 10), updated_at: endedAt }).eq('id', tenancyId).select().single();
+      if (error) return json({ error: error.message }, 400);
+      return json({ success: true, tenancy: data });
     }
 
     // ===== PROPERTY LINKS =====

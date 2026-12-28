@@ -1053,7 +1053,22 @@ function TenancyDialog({ propertyId, onCreated }) {
   const [open, setOpen] = useState(false);
   const [form, setForm] = useState({ start_date: '', end_date: '', rent_amount: '', rent_frequency: 'monthly', deposit_amount: '' });
   const [tenants, setTenants] = useState([{ first_name: '', last_name: '', email: '', is_lead: true }]);
+  const [scope, setScope] = useState('whole_property');
+  const [rooms, setRooms] = useState([]);
+  const [roomIds, setRoomIds] = useState([]);
   const [loading, setLoading] = useState(false);
+
+  useEffect(() => {
+    if (!open) return;
+    (async () => {
+      try {
+        const result = await api(`rooms?property_id=${encodeURIComponent(propertyId)}`);
+        setRooms(result.rooms || []);
+      } catch (error) {
+        toast.error(error.message || 'Unable to load rooms');
+      }
+    })();
+  }, [open, propertyId]);
 
   function updateTenant(index, field, value) {
     setTenants((current) => current.map((tenant, tenantIndex) => tenantIndex === index ? { ...tenant, [field]: value } : tenant));
@@ -1066,7 +1081,7 @@ function TenancyDialog({ propertyId, onCreated }) {
   async function submit() {
     setLoading(true);
     try {
-      const result = await api('tenancies', { method: 'POST', body: JSON.stringify({ ...form, tenants, property_id: propertyId, rent_amount: parseFloat(form.rent_amount)||null, deposit_amount: parseFloat(form.deposit_amount)||null }) });
+      const result = await api('tenancies', { method: 'POST', body: JSON.stringify({ ...form, tenants, scope, room_ids: scope === 'room' ? roomIds : [], property_id: propertyId, rent_amount: parseFloat(form.rent_amount)||null, deposit_amount: parseFloat(form.deposit_amount)||null }) });
       toast.success('Tenancy created');
       if (result.warning) {
         toast.error(result.warning);
@@ -1103,6 +1118,34 @@ function TenancyDialog({ propertyId, onCreated }) {
               </div>
             ))}
           </div>
+          <div>
+            <Label>Tenancy scope</Label>
+            <Select value={scope} onValueChange={setScope}>
+              <SelectTrigger><SelectValue /></SelectTrigger>
+              <SelectContent>
+                <SelectItem value="whole_property">Whole property</SelectItem>
+                <SelectItem value="room">Individual room</SelectItem>
+              </SelectContent>
+            </Select>
+          </div>
+          {scope === 'room' && (
+            <div className="space-y-2">
+              <Label>Assigned room</Label>
+              {rooms.length === 0 ? (
+                <p className="text-sm text-slate-500">No rooms configured for this property.</p>
+              ) : rooms.map((room) => (
+                <label key={room.id} className="flex items-center justify-between rounded-lg border p-3 text-sm">
+                  <span>{room.name} — {room.status}</span>
+                  <input
+                    type="checkbox"
+                    checked={roomIds.includes(room.id)}
+                    disabled={room.status === 'unavailable' || room.status === 'occupied'}
+                    onChange={(event) => setRoomIds((current) => event.target.checked ? [...current, room.id] : current.filter((id) => id !== room.id))}
+                  />
+                </label>
+              ))}
+            </div>
+          )}
           <div className="grid grid-cols-2 gap-3">
             <div><Label>Start date</Label><Input type="date" value={form.start_date} onChange={(e)=>setForm({...form,start_date:e.target.value})}/></div>
             <div><Label>End date</Label><Input type="date" value={form.end_date} onChange={(e)=>setForm({...form,end_date:e.target.value})}/></div>
@@ -1148,7 +1191,7 @@ function PropertyCard({ property, onChanged, loc, profile }) {
         <div className="flex flex-wrap gap-2">
           {profile?.role === 'landlord' ? <PropertyEditDialog property={property} onSaved={() => { load(); onChanged(); }} /> : null}
           {profile?.role === 'landlord' ? <PropertyPhotosDialog property={property} detail={detail} onSaved={() => { load(); onChanged(); }} /> : null}
-          <TenancyDialog propertyId={property.id} onCreated={()=>{load(); onChanged();}}/>
+          {profile?.role === 'landlord' ? <TenancyDialog propertyId={property.id} onCreated={()=>{load(); onChanged();}}/> : null}
           {profile?.role === 'landlord' ? (
             <Button variant="outline" size="sm" type="button" onClick={async () => {
               if (!confirm('Delete this property? This will remove all linked tenancies, inspections, contracts and issues.')) return;
@@ -2086,16 +2129,16 @@ function Dashboard({ user, profile, onSignOut, loc, updateLoc }) {
             <TabsTrigger value="documents"><FileText className="h-4 w-4 mr-2"/>Documents</TabsTrigger>
             <TabsTrigger value="maintenance"><Wrench className="h-4 w-4 mr-2"/>Maintenance</TabsTrigger>
             <TabsTrigger value="receipts"><CheckCircle2 className="h-4 w-4 mr-2"/>Receipts</TabsTrigger>
-            <TabsTrigger value="inventory"><Camera className="h-4 w-4 mr-2"/>{t('aiInventory', lang)}</TabsTrigger>
-            <TabsTrigger value="contract"><FileText className="h-4 w-4 mr-2"/>{t('aiContract', lang)}</TabsTrigger>
-            <TabsTrigger value="damage"><ScanSearch className="h-4 w-4 mr-2"/>{t('aiDamage', lang)}</TabsTrigger>
-            <TabsTrigger value="rent"><TrendingUp className="h-4 w-4 mr-2"/>{t('aiRent', lang)}</TabsTrigger>
-            <TabsTrigger value="copilot"><Bot className="h-4 w-4 mr-2"/>{t('aiCopilot', lang)}</TabsTrigger>
-            <TabsTrigger value="disputes"><Sparkles className="h-4 w-4 mr-2"/>Disputes</TabsTrigger>
-            <TabsTrigger value="applications"><FileText className="h-4 w-4 mr-2"/>Applications</TabsTrigger>
-            <TabsTrigger value="links"><ScanSearch className="h-4 w-4 mr-2"/>Saved links</TabsTrigger>
-            <TabsTrigger value="gallery"><Camera className="h-4 w-4 mr-2"/>Gallery</TabsTrigger>
-            <TabsTrigger value="payments"><Calendar className="h-4 w-4 mr-2"/>Payments</TabsTrigger>
+            {profile?.role === 'landlord' && <TabsTrigger value="inventory"><Camera className="h-4 w-4 mr-2"/>{t('aiInventory', lang)}</TabsTrigger>}
+            {profile?.role === 'landlord' && <TabsTrigger value="contract"><FileText className="h-4 w-4 mr-2"/>{t('aiContract', lang)}</TabsTrigger>}
+            {profile?.role === 'landlord' && <TabsTrigger value="damage"><ScanSearch className="h-4 w-4 mr-2"/>{t('aiDamage', lang)}</TabsTrigger>}
+            {profile?.role === 'landlord' && <TabsTrigger value="rent"><TrendingUp className="h-4 w-4 mr-2"/>{t('aiRent', lang)}</TabsTrigger>}
+            {profile?.role === 'landlord' && <TabsTrigger value="copilot"><Bot className="h-4 w-4 mr-2"/>{t('aiCopilot', lang)}</TabsTrigger>}
+            {profile?.role === 'landlord' && <TabsTrigger value="disputes"><Sparkles className="h-4 w-4 mr-2"/>Disputes</TabsTrigger>}
+            {profile?.role === 'landlord' && <TabsTrigger value="applications"><FileText className="h-4 w-4 mr-2"/>Applications</TabsTrigger>}
+            {profile?.role === 'landlord' && <TabsTrigger value="links"><ScanSearch className="h-4 w-4 mr-2"/>Saved links</TabsTrigger>}
+            {profile?.role === 'landlord' && <TabsTrigger value="gallery"><Camera className="h-4 w-4 mr-2"/>Gallery</TabsTrigger>}
+            {profile?.role === 'landlord' && <TabsTrigger value="payments"><Calendar className="h-4 w-4 mr-2"/>Payments</TabsTrigger>}
             <TabsTrigger value="chat"><MessageSquare className="h-4 w-4 mr-2"/>Chat</TabsTrigger>
             <TabsTrigger value="issues"><Wrench className="h-4 w-4 mr-2"/>{t('issues', lang)}</TabsTrigger>
             {profile?.role === 'landlord' && <TabsTrigger value="audit"><ShieldCheck className="h-4 w-4 mr-2"/>{t('audit', lang) || 'Audit'}</TabsTrigger>}
