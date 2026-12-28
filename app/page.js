@@ -269,38 +269,13 @@ function Landing({ onGetStarted, onSignIn, loc, updateLoc }) {
         </div>
       </section>
 
-      {/* TESTIMONIALS */}
-      <section className="py-20 bg-white dark:bg-slate-900" id="testimonials">
-        <div className="container mx-auto px-6">
-          <div className="text-center max-w-2xl mx-auto mb-14">
-            <Badge className="mb-3 bg-brand-100 text-brand-700">Reviews</Badge>
-            <h2 className="text-3xl md:text-4xl font-bold text-slate-900 dark:text-slate-100">Loved by landlords and tenants.</h2>
-          </div>
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-6 max-w-5xl mx-auto">
-            {[
-              {q:'Saved me £400 in inventory clerk fees on my first property. The AI report was more detailed than any inventory I have ever paid for.', a:'Sarah W.', r:'Landlord, Manchester'},
-              {q:'My landlord tried to keep my deposit for damage that was clearly there when I moved in. HomeProof\'s evidence bundle got me my full £1,200 back.', a:'James K.', r:'Tenant, London'},
-              {q:'Manages our 47-property portfolio. Compliance reminders alone justify the subscription. The AI dispute builder is wizardry.', a:'Priya M.', r:'Letting Agency, Birmingham'},
-            ].map((tt, i) => (
-              <Card key={i} className="border-slate-200 dark:border-slate-800">
-                <CardContent className="pt-6">
-                  <div className="text-brand-500 text-2xl mb-3">★★★★★</div>
-                  <p className="text-sm text-slate-700 dark:text-slate-300 mb-4">&ldquo;{tt.q}&rdquo;</p>
-                  <div><div className="font-semibold text-slate-900 dark:text-slate-100 text-sm">{tt.a}</div><div className="text-xs text-slate-500">{tt.r}</div></div>
-                </CardContent>
-              </Card>
-            ))}
-          </div>
-        </div>
-      </section>
-
       {/* ABOUT */}
       <section className="py-20 bg-ink-700 text-white" id="about">
         <div className="container mx-auto px-6 grid grid-cols-1 md:grid-cols-2 gap-10 items-center">
           <div>
             <Badge className="mb-3 bg-brand-500 text-white hover:bg-brand-500">About HomeProof</Badge>
-            <h2 className="text-3xl md:text-4xl font-bold">Built by people who&apos;ve been on both sides of a deposit dispute.</h2>
-            <p className="mt-4 text-slate-300">Every year, UK tenants lose over £100 million in unfair deposit deductions. Landlords lose just as much chasing repair claims and disputes that drag on for months.</p>
+            <h2 className="text-3xl md:text-4xl font-bold">A practical record for every part of a tenancy.</h2>
+            <p className="mt-4 text-slate-300">HomeProof brings property records, tenant workflows and AI-assisted document review into one application.</p>
             <p className="mt-3 text-slate-300">HomeProof helps organise photos, documents and messages into structured, time-stamped tenancy records. AI outputs are generated observations and must be reviewed before use.</p>
             <p className="mt-3 text-brand-400 font-semibold">Proof for every part of your tenancy.</p>
           </div>
