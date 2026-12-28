@@ -3,6 +3,7 @@ import { getSupabaseAdmin, getUserFromRequest } from '@/lib/supabaseAdmin';
 import OpenAI from 'openai';
 import Stripe from 'stripe';
 import PDFDocument from 'pdfkit';
+import { randomBytes, createHash } from 'crypto';
 
 export const runtime = 'nodejs';
 export const maxDuration = 60;
@@ -11,6 +12,18 @@ const openai = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
 const stripe = process.env.STRIPE_SECRET_KEY ? new Stripe(process.env.STRIPE_SECRET_KEY, { apiVersion: '2022-11-15' }) : null;
 const resendApiKey = process.env.RESEND_API_KEY;
 const resendFromEmail = process.env.RESEND_FROM_EMAIL || 'no-reply@thehomeproof.co.uk';
+
+function normalizeEmail(email) {
+  return String(email || '').trim().toLowerCase();
+}
+
+function createInvitationToken() {
+  return randomBytes(32).toString('base64url');
+}
+
+function hashInvitationToken(token) {
+  return createHash('sha256').update(String(token)).digest('hex');
+}
 
 async function sendEmailWithResend({ to, from, replyTo, subject, text, html }) {
   if (!resendApiKey) throw new Error('Resend API key not configured');
@@ -613,20 +626,45 @@ async function handle(request, { params }) {
       return json({ message: 'AI Tenancy Manager API ready', timestamp: new Date().toISOString() });
     }
 
+    // Public invitation preview: disclose only email/status, never property information.
+    if (path === 'invitations/validate' && method === 'POST') {
+      const body = await request.json();
+      const token = String(body.token || '').trim();
+      if (!token) return json({ error: 'Invitation token required' }, 400);
+      const { data: invitation } = await getSupabaseAdmin()
+        .from('tenancy_invitations')
+        .select('email, status, expires_at')
+        .eq('token_hash', hashInvitationToken(token))
+        .maybeSingle();
+      if (!invitation) return json({ error: 'Invitation is invalid' }, 404);
+      if (invitation.status !== 'pending' || new Date(invitation.expires_at) <= new Date()) {
+        return json({ valid: false, status: invitation.status === 'pending' ? 'expired' : invitation.status }, 410);
+      }
+      return json({ valid: true, email: invitation.email, status: invitation.status });
+    }
+
     // Public: signup (auto-confirms email for smooth MVP UX)
     if (path === 'auth/signup' && method === 'POST') {
       const body = await request.json();
-      const email = (body?.email || '').trim().toLowerCase();
-      const { password, name } = body;
+      const email = normalizeEmail(body?.email);
+      const { password, name, inviteToken } = body;
       if (!email || !password) return json({ error: 'email and password required' }, 400);
       const admin = getSupabaseAdmin();
-      const { data: invitation } = await admin
-        .from('tenancies')
-        .select('id')
-        .eq('tenant_email', email)
-        .is('tenant_id', null)
-        .limit(1)
-        .maybeSingle();
+      let invitation = null;
+      if (inviteToken) {
+        const { data: validInvitation } = await admin
+          .from('tenancy_invitations')
+          .select('email, status, expires_at')
+          .eq('token_hash', hashInvitationToken(inviteToken))
+          .maybeSingle();
+        if (!validInvitation || validInvitation.status !== 'pending' || new Date(validInvitation.expires_at) <= new Date()) {
+          return json({ error: 'Invitation is invalid or has expired' }, 400);
+        }
+        if (normalizeEmail(validInvitation.email) !== email) {
+          return json({ error: 'Signup email must match the invitation' }, 403);
+        }
+        invitation = validInvitation;
+      }
       const role = invitation ? 'tenant' : 'landlord';
       const { data, error } = await admin.auth.admin.createUser({
         email,
@@ -646,15 +684,6 @@ async function handle(request, { params }) {
         console.error('Profile creation failed during signup', profileError);
         return json({ error: 'Signup failed. Please try again.' }, 500);
       }
-      try {
-        await admin
-          .from('tenancies')
-          .update({ tenant_id: data.user.id })
-          .eq('tenant_email', email)
-          .is('tenant_id', null);
-      } catch (linkError) {
-        console.error('Failed to link invited tenancies during signup', linkError);
-      }
       return json({ user: data.user });
     }
 
@@ -669,28 +698,20 @@ async function handle(request, { params }) {
       const resetUrl = process.env.NEXT_PUBLIC_RESET_PASSWORD_URL || `${getAppBaseUrl()}/reset-password`;
       const admin = getSupabaseAdmin();
 
-      console.log('[RECOVERY] POST /api/auth/recover called');
-      console.log('[RECOVERY] Email:', email);
-      console.log('[RECOVERY] NEXT_PUBLIC_RESET_PASSWORD_URL env var:', process.env.NEXT_PUBLIC_RESET_PASSWORD_URL);
-      console.log('[RECOVERY] getAppBaseUrl():', getAppBaseUrl());
-      console.log('[RECOVERY] Final resetUrl being passed to generateLink:', resetUrl);
+      console.log('[RECOVERY] Password recovery requested');
 
       let actionLink;
       try {
-        console.log('[RECOVERY] Calling generateLink with:', { type: 'recovery', email, redirectTo: resetUrl });
         const result = await admin.auth.admin.generateLink({ type: 'recovery', email, redirectTo: resetUrl });
-        console.log('[RECOVERY] Full Supabase response:', JSON.stringify(result, null, 2));
         if (result.error) {
           console.error('[RECOVERY] Supabase generateLink error', result.error);
           throw new Error(result.error.message || 'Failed to generate recovery link');
         }
         let generatedLink = result.data?.properties?.action_link || result.data?.action_link;
-        console.log('[RECOVERY] actionLink generated from Supabase:', generatedLink);
         
         // Fix: Manually reconstruct the URL with proper URL encoding of redirect_to
         if (generatedLink) {
           const url = new URL(generatedLink);
-          console.log('[RECOVERY] Original redirect_to param:', url.searchParams.get('redirect_to'));
           
           // Extract the token
           const token = url.searchParams.get('token');
@@ -866,17 +887,211 @@ async function handle(request, { params }) {
         .from('properties')
         .insert({
           landlord_id: user.id,
-          name: body.name || null,
+          building_id: body.building_id || null,
+          management_mode: body.building_id ? 'building_unit' : 'standalone',
+          name: body.name || body.unit_name || null,
+          unit_name: body.unit_name || body.name || null,
+          property_type: body.property_type || null,
+          bedrooms: body.bedrooms == null ? null : Number(body.bedrooms),
+          bathrooms: body.bathrooms == null ? null : Number(body.bathrooms),
+          description: body.description || null,
+          area_sqm: body.area_sqm == null ? null : Number(body.area_sqm),
           address_line1: body.address_line1,
           address_line2: body.address_line2 || null,
           city: body.city || null,
           postcode: body.postcode || null,
           country: body.country || 'UK',
+          photo_urls: Array.isArray(body.photo_urls) ? body.photo_urls : [],
         })
         .select()
         .single();
       if (error) return json({ error: error.message }, 400);
       return json({ property: data }, 201);
+    }
+
+    // ===== BUILDINGS =====
+    if (path === 'buildings' && method === 'GET') {
+      if (profile?.role !== 'landlord') return json({ error: 'Only landlords can view buildings' }, 403);
+      const { data, error } = await admin.from('buildings').select('*').eq('landlord_id', user.id).order('created_at', { ascending: false });
+      if (error) return json({ error: error.message }, 500);
+      return json({ buildings: data || [] });
+    }
+
+    if (path === 'buildings' && method === 'POST') {
+      if (profile?.role !== 'landlord') return json({ error: 'Only landlords can create buildings' }, 403);
+      const body = await request.json();
+      if (!body.name || !body.address_line1) return json({ error: 'name and address_line1 required' }, 400);
+      const { data, error } = await admin.from('buildings').insert({
+        landlord_id: user.id,
+        name: body.name,
+        building_type: body.building_type || null,
+        address_line1: body.address_line1,
+        address_line2: body.address_line2 || null,
+        city: body.city || null,
+        postcode: body.postcode || null,
+        country: body.country || 'GB',
+        description: body.description || null,
+        photo_urls: Array.isArray(body.photo_urls) ? body.photo_urls : [],
+        shared_facilities: Array.isArray(body.shared_facilities) ? body.shared_facilities : [],
+      }).select().single();
+      if (error) return json({ error: error.message }, 400);
+      return json({ building: data }, 201);
+    }
+
+    const buildingMatch = path.match(/^buildings\/([^/]+)$/);
+    if (buildingMatch && method === 'GET') {
+      if (profile?.role !== 'landlord') return json({ error: 'Only landlords can view buildings' }, 403);
+      const { data: building, error } = await admin.from('buildings').select('*').eq('id', buildingMatch[1]).eq('landlord_id', user.id).maybeSingle();
+      if (error) return json({ error: error.message }, 500);
+      if (!building) return json({ error: 'Not found' }, 404);
+      const [{ data: properties }, { data: communalAreas }] = await Promise.all([
+        admin.from('properties').select('*').eq('building_id', building.id).order('created_at', { ascending: false }),
+        admin.from('communal_areas').select('*').eq('building_id', building.id).order('created_at', { ascending: false }),
+      ]);
+      return json({ building, properties: properties || [], communal_areas: communalAreas || [] });
+    }
+
+    if (buildingMatch && method === 'PATCH') {
+      if (profile?.role !== 'landlord') return json({ error: 'Only landlords can modify buildings' }, 403);
+      const body = await request.json();
+      const allowed = ['name', 'building_type', 'address_line1', 'address_line2', 'city', 'postcode', 'country', 'description', 'photo_urls', 'shared_facilities'];
+      const updates = Object.fromEntries(Object.entries(body).filter(([key]) => allowed.includes(key)));
+      updates.updated_at = new Date().toISOString();
+      const { data, error } = await admin.from('buildings').update(updates).eq('id', buildingMatch[1]).eq('landlord_id', user.id).select().single();
+      if (error) return json({ error: error.message }, 400);
+      return json({ building: data });
+    }
+
+    if (buildingMatch && method === 'DELETE') {
+      if (profile?.role !== 'landlord') return json({ error: 'Only landlords can delete buildings' }, 403);
+      const { data: building } = await admin.from('buildings').select('id').eq('id', buildingMatch[1]).eq('landlord_id', user.id).maybeSingle();
+      if (!building) return json({ error: 'Not found' }, 404);
+      const { count } = await admin.from('properties').select('id', { count: 'exact', head: true }).eq('building_id', building.id);
+      if (count && count > 0) return json({ error: 'Remove or reassign building units before deleting the building' }, 409);
+      const { error } = await admin.from('buildings').delete().eq('id', building.id);
+      if (error) return json({ error: error.message }, 500);
+      return json({ success: true });
+    }
+
+    // ===== ROOMS =====
+    if (path === 'rooms' && method === 'GET') {
+      const url = new URL(request.url);
+      const propertyId = url.searchParams.get('property_id');
+      if (profile?.role === 'landlord') {
+        let q = admin.from('rooms').select('*').order('created_at', { ascending: false });
+        if (propertyId) q = q.eq('property_id', propertyId);
+        const { data: propertyIds } = await admin.from('properties').select('id').eq('landlord_id', user.id);
+        const ids = (propertyIds || []).map((item) => item.id);
+        if (ids.length === 0) return json({ rooms: [] });
+        q = q.in('property_id', ids);
+        const { data, error } = await q;
+        if (error) return json({ error: error.message }, 500);
+        return json({ rooms: data || [] });
+      }
+      const { data: occupancy } = await admin.from('tenancy_occupants').select('tenancy_id').eq('user_id', user.id);
+      const tenancyIds = (occupancy || []).map((item) => item.tenancy_id);
+      if (tenancyIds.length === 0) return json({ rooms: [] });
+      const { data: assignments } = await admin.from('tenancy_room_assignments').select('room_id').in('tenancy_id', tenancyIds).is('ended_at', null);
+      const roomIds = [...new Set((assignments || []).map((item) => item.room_id))];
+      if (roomIds.length === 0) return json({ rooms: [] });
+      const { data, error } = await admin.from('rooms').select('*').in('id', roomIds);
+      if (error) return json({ error: error.message }, 500);
+      return json({ rooms: data || [] });
+    }
+
+    if (path === 'rooms' && method === 'POST') {
+      if (profile?.role !== 'landlord') return json({ error: 'Only landlords can create rooms' }, 403);
+      const body = await request.json();
+      if (!body.property_id || !body.name) return json({ error: 'property_id and name required' }, 400);
+      const { data: property } = await admin.from('properties').select('id').eq('id', body.property_id).eq('landlord_id', user.id).maybeSingle();
+      if (!property) return json({ error: 'Property not found or not authorized' }, 403);
+      const { data, error } = await admin.from('rooms').insert({
+        property_id: body.property_id,
+        name: body.name,
+        room_type: body.room_type || null,
+        description: body.description || null,
+        dimensions: body.dimensions || null,
+        furnishing: body.furnishing || null,
+        rent_amount: body.rent_amount == null ? null : Number(body.rent_amount),
+        status: body.status || 'available',
+        photo_urls: Array.isArray(body.photo_urls) ? body.photo_urls : [],
+      }).select().single();
+      if (error) return json({ error: error.message }, 400);
+      return json({ room: data }, 201);
+    }
+
+    const roomMatch = path.match(/^rooms\/([^/]+)$/);
+    if (roomMatch && method === 'PATCH') {
+      if (profile?.role !== 'landlord') return json({ error: 'Only landlords can modify rooms' }, 403);
+      const body = await request.json();
+      const { data: room } = await admin.from('rooms').select('*, properties!inner(landlord_id)').eq('id', roomMatch[1]).maybeSingle();
+      if (!room || room.properties?.landlord_id !== user.id) return json({ error: 'Room not found or not authorized' }, 403);
+      const allowed = ['name', 'room_type', 'description', 'dimensions', 'furnishing', 'rent_amount', 'status', 'photo_urls'];
+      const updates = Object.fromEntries(Object.entries(body).filter(([key]) => allowed.includes(key)));
+      updates.updated_at = new Date().toISOString();
+      const { data, error } = await admin.from('rooms').update(updates).eq('id', roomMatch[1]).select().single();
+      if (error) return json({ error: error.message }, 400);
+      return json({ room: data });
+    }
+
+    if (roomMatch && method === 'DELETE') {
+      if (profile?.role !== 'landlord') return json({ error: 'Only landlords can delete rooms' }, 403);
+      const { data: room } = await admin.from('rooms').select('*, properties!inner(landlord_id)').eq('id', roomMatch[1]).maybeSingle();
+      if (!room || room.properties?.landlord_id !== user.id) return json({ error: 'Room not found or not authorized' }, 403);
+      const { count } = await admin.from('tenancy_room_assignments').select('id', { count: 'exact', head: true }).eq('room_id', roomMatch[1]).is('ended_at', null);
+      if (count && count > 0) return json({ error: 'Cannot delete a room with an active tenancy' }, 409);
+      const { error } = await admin.from('rooms').delete().eq('id', roomMatch[1]);
+      if (error) return json({ error: error.message }, 500);
+      return json({ success: true });
+    }
+
+    // ===== COMMUNAL AREAS =====
+    if (path === 'communal-areas' && method === 'GET') {
+      const url = new URL(request.url);
+      const buildingId = url.searchParams.get('building_id');
+      const propertyId = url.searchParams.get('property_id');
+      if (profile?.role !== 'landlord') {
+        const { data: occupancy } = await admin.from('tenancy_occupants').select('tenancy_id').eq('user_id', user.id);
+        const tenancyIds = (occupancy || []).map((item) => item.tenancy_id);
+        if (!tenancyIds.length) return json({ communal_areas: [] });
+        const { data: tenancies } = await admin.from('tenancies').select('property_id').in('id', tenancyIds);
+        const propertyIds = [...new Set((tenancies || []).map((item) => item.property_id))];
+        if (!propertyIds.length) return json({ communal_areas: [] });
+        const { data, error } = await admin.from('communal_areas').select('*').in('property_id', propertyIds);
+        if (error) return json({ error: error.message }, 500);
+        return json({ communal_areas: data || [] });
+      }
+      let q = admin.from('communal_areas').select('*').order('created_at', { ascending: false });
+      if (buildingId) q = q.eq('building_id', buildingId);
+      if (propertyId) q = q.eq('property_id', propertyId);
+      const { data, error } = await q;
+      if (error) return json({ error: error.message }, 500);
+      return json({ communal_areas: data || [] });
+    }
+
+    if (path === 'communal-areas' && method === 'POST') {
+      if (profile?.role !== 'landlord') return json({ error: 'Only landlords can create communal areas' }, 403);
+      const body = await request.json();
+      if (!body.name || (!body.building_id && !body.property_id)) return json({ error: 'name and building_id or property_id required' }, 400);
+      if (body.building_id && body.property_id) return json({ error: 'Choose a building or property scope, not both' }, 400);
+      if (body.building_id) {
+        const { data: building } = await admin.from('buildings').select('id').eq('id', body.building_id).eq('landlord_id', user.id).maybeSingle();
+        if (!building) return json({ error: 'Building not found or not authorized' }, 403);
+      }
+      if (body.property_id) {
+        const { data: property } = await admin.from('properties').select('id').eq('id', body.property_id).eq('landlord_id', user.id).maybeSingle();
+        if (!property) return json({ error: 'Property not found or not authorized' }, 403);
+      }
+      const { data, error } = await admin.from('communal_areas').insert({
+        building_id: body.building_id || null,
+        property_id: body.property_id || null,
+        name: body.name,
+        area_type: body.area_type || null,
+        description: body.description || null,
+        photo_urls: Array.isArray(body.photo_urls) ? body.photo_urls : [],
+      }).select().single();
+      if (error) return json({ error: error.message }, 400);
+      return json({ communal_area: data }, 201);
     }
 
     // Single property: /properties/:id
@@ -885,6 +1100,16 @@ async function handle(request, { params }) {
       const id = propMatch[1];
       const { data: property } = await admin.from('properties').select('*').eq('id', id).maybeSingle();
       if (!property) return json({ error: 'Not found' }, 404);
+      if (profile?.role === 'landlord') {
+        if (property.landlord_id !== user.id) return json({ error: 'Not authorized' }, 403);
+      } else {
+        const { data: occupancy } = await admin.from('tenancy_occupants').select('tenancy_id').eq('user_id', user.id).limit(20);
+        const tenancyIds = (occupancy || []).map((item) => item.tenancy_id);
+        const linkedTenancy = tenancyIds.length
+          ? await admin.from('tenancies').select('id').eq('property_id', id).in('id', tenancyIds).limit(1)
+          : null;
+        if (!linkedTenancy?.data?.length) return json({ error: 'Not authorized' }, 403);
+      }
       const { data: tenancies } = await admin.from('tenancies').select('*').eq('property_id', id);
       const { data: inventories } = await admin.from('inventories').select('*').eq('property_id', id).order('created_at', { ascending: false });
       const { data: inspections } = await admin.from('inspections').select('*').eq('property_id', id).order('created_at', { ascending: false });
@@ -935,55 +1160,172 @@ async function handle(request, { params }) {
     if (path === 'tenancies' && method === 'POST') {
       if (profile?.role !== 'landlord') return json({ error: 'Only landlords can create tenancies' }, 403);
       const body = await request.json();
-      const tenantEmail = body.tenant_email?.trim().toLowerCase() || null;
-      let tenant_id = null;
-      if (tenantEmail) {
-        const { data: tenantProfile } = await admin
-          .from('profiles')
-          .select('id')
-          .eq('email', tenantEmail)
-          .maybeSingle();
-        if (tenantProfile) tenant_id = tenantProfile.id;
-      }
-      const { data, error } = await admin
-        .from('tenancies')
-        .insert({
-          property_id: body.property_id,
-          landlord_id: user.id,
-          tenant_id,
-          tenant_email: tenantEmail,
-          start_date: body.start_date || null,
-          end_date: body.end_date || null,
-          rent_amount: body.rent_amount || null,
-          rent_frequency: body.rent_frequency || 'monthly',
-          deposit_amount: body.deposit_amount || null,
-        })
-        .select()
-        .single();
+      const { data: ownedProperty } = await admin.from('properties').select('id').eq('id', body.property_id).eq('landlord_id', user.id).maybeSingle();
+      if (!ownedProperty) return json({ error: 'Property not found or not authorized' }, 403);
+
+      const tenants = Array.isArray(body.tenants) && body.tenants.length
+        ? body.tenants
+        : (body.tenant_email ? [{ first_name: body.first_name || '', last_name: body.last_name || '', email: body.tenant_email, is_lead: true }] : []);
+      if (tenants.length === 0) return json({ error: 'At least one tenant is required' }, 400);
+
+      const seenEmails = new Set();
+      const normalizedTenants = tenants.map((tenant, index) => {
+        const email = normalizeEmail(tenant.email);
+        if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw new Error('A valid tenant email is required');
+        if (seenEmails.has(email)) throw new Error(`Duplicate tenant email: ${email}`);
+        seenEmails.add(email);
+        return {
+          first_name: String(tenant.first_name || '').trim(),
+          last_name: String(tenant.last_name || '').trim(),
+          email,
+          is_lead: tenants.length === 1 ? true : !!tenant.is_lead,
+        };
+      });
+      const leadCount = normalizedTenants.filter((tenant) => tenant.is_lead).length;
+      if (leadCount !== 1) return json({ error: 'Exactly one lead tenant is required' }, 400);
+
+      const leadTenant = normalizedTenants.find((tenant) => tenant.is_lead);
+      const { data: leadProfile } = await admin.from('profiles').select('id').eq('email', leadTenant.email).maybeSingle();
+      const { data: tenancy, error } = await admin.from('tenancies').insert({
+        property_id: body.property_id,
+        landlord_id: user.id,
+        tenant_id: leadProfile?.id || null,
+        tenant_email: leadTenant.email,
+        start_date: body.start_date || null,
+        end_date: body.end_date || null,
+        rent_amount: body.rent_amount || null,
+        rent_frequency: body.rent_frequency || 'monthly',
+        deposit_amount: body.deposit_amount || null,
+      }).select().single();
       if (error) return json({ error: error.message }, 400);
-      const tenancy = data;
-      let warning = null;
-      if (tenantEmail) {
+
+      const occupants = [];
+      const invitations = [];
+      const warnings = [];
+      for (const tenant of normalizedTenants) {
+        const { data: occupant, error: occupantError } = await admin.from('tenancy_occupants').insert({
+          tenancy_id: tenancy.id,
+          user_id: null,
+          first_name: tenant.first_name,
+          last_name: tenant.last_name,
+          email: tenant.email,
+          is_lead: tenant.is_lead,
+        }).select().single();
+        if (occupantError) {
+          warnings.push(`Could not create occupant ${tenant.email}: ${occupantError.message}`);
+          continue;
+        }
+
+        const existingProfile = await admin.from('profiles').select('id').eq('email', tenant.email).maybeSingle();
+        const token = createInvitationToken();
+        const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
+        const { data: invitation, error: invitationError } = await admin.from('tenancy_invitations').insert({
+          tenancy_id: tenancy.id,
+          occupant_id: occupant.id,
+          email: tenant.email,
+          token_hash: hashInvitationToken(token),
+          status: 'pending',
+          expires_at: expiresAt,
+          sent_at: new Date().toISOString(),
+          created_by: user.id,
+        }).select().single();
+        if (invitationError) {
+          warnings.push(`Could not create invitation for ${tenant.email}: ${invitationError.message}`);
+          continue;
+        }
+
+        if (existingProfile.data?.id) {
+          await admin.from('tenancy_occupants').update({ user_id: existingProfile.data.id }).eq('id', occupant.id);
+        }
+
         if (resendApiKey) {
-          const inviteLink = `${getAppBaseUrl()}/?inviteEmail=${encodeURIComponent(tenantEmail)}`;
+          const inviteLink = `${getAppBaseUrl()}/?inviteToken=${encodeURIComponent(token)}&inviteEmail=${encodeURIComponent(tenant.email)}`;
           try {
             await sendEmailWithResend({
-              to: tenantEmail,
+              to: tenant.email,
               from: resendFromEmail,
               replyTo: user.email,
               subject: 'You’ve been invited to HomeProof',
-              text: `${user.email} invited you to HomeProof to manage your tenancy. Click here to accept: ${inviteLink}`,
-              html: `<p><strong>${user.email}</strong> invited you to HomeProof to manage your tenancy.</p><p><a href="${inviteLink}">Accept your invitation</a></p><p>If you already have an account, sign in with this email to view your tenancy.</p>`,
+              text: `You have been invited to manage your tenancy on HomeProof. Open this link: ${inviteLink}`,
+              html: `<p>You have been invited to manage your tenancy on HomeProof.</p><p><a href="${inviteLink}">Accept your invitation</a></p><p>This invitation expires in 7 days and can only be used by ${tenant.email}.</p>`,
             });
           } catch (emailError) {
-            console.error('Failed to send tenancy invite email', emailError);
-            warning = `Tenancy created, but invite email failed to send: ${emailError?.message || emailError}`;
+            warnings.push(`Could not email ${tenant.email}: ${emailError.message}`);
           }
         } else {
-          warning = 'Tenancy created, but invite email was not sent because email provider is not configured.';
+          warnings.push(`Email was not sent to ${tenant.email}: email provider is not configured.`);
         }
+        occupants.push(occupant);
+        invitations.push({ id: invitation.id, email: tenant.email, status: 'pending' });
       }
-      return json({ tenancy, warning }, 201);
+
+      return json({ tenancy, occupants, invitations, warning: warnings.join(' ') || null }, 201);
+    }
+
+    if (path === 'invitations/accept' && method === 'POST') {
+      const body = await request.json();
+      const token = String(body.token || '').trim();
+      if (!token) return json({ error: 'Invitation token required' }, 400);
+      const { data: invitation } = await admin
+        .from('tenancy_invitations')
+        .select('id, tenancy_id, occupant_id, email, status, expires_at')
+        .eq('token_hash', hashInvitationToken(token))
+        .maybeSingle();
+      if (!invitation) return json({ error: 'Invitation is invalid' }, 404);
+      if (normalizeEmail(invitation.email) !== normalizeEmail(user.email)) return json({ error: 'Invitation belongs to a different email address' }, 403);
+      if (invitation.status !== 'pending') return json({ error: 'Invitation is no longer pending' }, 410);
+      if (new Date(invitation.expires_at) <= new Date()) {
+        await admin.from('tenancy_invitations').update({ status: 'expired', updated_at: new Date().toISOString() }).eq('id', invitation.id);
+        return json({ error: 'Invitation has expired' }, 410);
+      }
+
+      await admin.from('tenancy_occupants').update({ user_id: user.id, updated_at: new Date().toISOString() }).eq('id', invitation.occupant_id);
+      const { data: occupant } = await admin.from('tenancy_occupants').select('is_lead').eq('id', invitation.occupant_id).maybeSingle();
+      if (occupant?.is_lead) {
+        await admin.from('tenancies').update({ tenant_id: user.id }).eq('id', invitation.tenancy_id);
+      }
+      await admin.from('profiles').update({ role: 'tenant' }).eq('id', user.id);
+      await admin.from('tenancy_invitations').update({
+        status: 'accepted',
+        accepted_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+      }).eq('id', invitation.id);
+      return json({ success: true, tenancy_id: invitation.tenancy_id });
+    }
+
+    const invitationMatch = path.match(/^invitations\/([^/]+)\/(resend|revoke)$/);
+    if (invitationMatch && method === 'POST') {
+      if (profile?.role !== 'landlord') return json({ error: 'Only landlords can manage invitations' }, 403);
+      const invitationId = invitationMatch[1];
+      const action = invitationMatch[2];
+      const { data: invitation } = await admin.from('tenancy_invitations').select('*').eq('id', invitationId).eq('created_by', user.id).maybeSingle();
+      if (!invitation) return json({ error: 'Invitation not found' }, 404);
+      if (action === 'revoke') {
+        await admin.from('tenancy_invitations').update({ status: 'revoked', revoked_at: new Date().toISOString(), updated_at: new Date().toISOString() }).eq('id', invitationId);
+        return json({ success: true, status: 'revoked' });
+      }
+      if (invitation.status === 'accepted') return json({ error: 'Accepted invitations cannot be resent' }, 400);
+      const token = createInvitationToken();
+      await admin.from('tenancy_invitations').update({
+        token_hash: hashInvitationToken(token),
+        status: 'pending',
+        expires_at: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString(),
+        revoked_at: null,
+        sent_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+      }).eq('id', invitationId);
+      if (resendApiKey) {
+        const inviteLink = `${getAppBaseUrl()}/?inviteToken=${encodeURIComponent(token)}&inviteEmail=${encodeURIComponent(invitation.email)}`;
+        await sendEmailWithResend({
+          to: invitation.email,
+          from: resendFromEmail,
+          replyTo: user.email,
+          subject: 'Reminder: you are invited to HomeProof',
+          text: `Open this invitation link: ${inviteLink}`,
+          html: `<p>You have been invited to manage your tenancy on HomeProof.</p><p><a href="${inviteLink}">Accept invitation</a></p>`,
+        });
+      }
+      return json({ success: true, status: 'pending' });
     }
 
     const tenancyMatch = path.match(/^tenancies\/([^/]+)$/);

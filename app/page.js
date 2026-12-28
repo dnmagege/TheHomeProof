@@ -344,6 +344,7 @@ function AuthPage({ mode, setMode, onSuccess, onBack, loc }) {
   const [loading, setLoading] = useState(false);
   const [resetCooldown, setResetCooldown] = useState(0);
   const [inviteEmail, setInviteEmail] = useState('');
+  const [inviteToken, setInviteToken] = useState('');
 
   useEffect(() => {
     if (!resetCooldown) return;
@@ -357,11 +358,13 @@ function AuthPage({ mode, setMode, onSuccess, onBack, loc }) {
     if (typeof window === 'undefined') return;
     const params = new URLSearchParams(window.location.search);
     const invite = params.get('inviteEmail')?.trim();
+    const token = params.get('inviteToken')?.trim();
     if (invite) {
       setInviteEmail(invite);
       setEmail((current) => current || invite);
       setRole('tenant');
     }
+    if (token) setInviteToken(token);
   }, []);
 
   async function handle(e) {
@@ -373,13 +376,25 @@ function AuthPage({ mode, setMode, onSuccess, onBack, loc }) {
         const res = await fetch('/api/auth/signup', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ email, password, name, role }),
+          body: JSON.stringify({ email, password, name, role, inviteToken: inviteToken || undefined }),
         });
         const j = await res.json();
         if (!res.ok) throw new Error(j.error || 'Signup failed');
         // Now sign in
         const { error: siErr } = await supabase.auth.signInWithPassword({ email, password });
         if (siErr) throw siErr;
+        if (inviteToken) {
+          const session = await supabase.auth.getSession();
+          const accessToken = session.data.session?.access_token;
+          if (!accessToken) throw new Error('Could not establish your tenant session');
+          const acceptResponse = await fetch('/api/invitations/accept', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${accessToken}` },
+            body: JSON.stringify({ token: inviteToken }),
+          });
+          const acceptJson = await acceptResponse.json();
+          if (!acceptResponse.ok) throw new Error(acceptJson.error || 'Could not accept invitation');
+        }
         toast.success('Welcome to HomeProof!');
         onSuccess();
       } else if (mode === 'forgot') {
@@ -1036,33 +1051,22 @@ function DamageResult({ data }) {
 
 function TenancyDialog({ propertyId, onCreated }) {
   const [open, setOpen] = useState(false);
-  const [form, setForm] = useState({ tenant_email: '', start_date: '', end_date: '', rent_amount: '', rent_frequency: 'monthly', deposit_amount: '' });
+  const [form, setForm] = useState({ start_date: '', end_date: '', rent_amount: '', rent_frequency: 'monthly', deposit_amount: '' });
+  const [tenants, setTenants] = useState([{ first_name: '', last_name: '', email: '', is_lead: true }]);
   const [loading, setLoading] = useState(false);
-  const [inviteLink, setInviteLink] = useState('');
 
-  useEffect(() => {
-    if (typeof window === 'undefined') return;
-    if (form.tenant_email) {
-      setInviteLink(`${window.location.origin}/?inviteEmail=${encodeURIComponent(form.tenant_email.trim())}`);
-    } else {
-      setInviteLink('');
-    }
-  }, [form.tenant_email]);
+  function updateTenant(index, field, value) {
+    setTenants((current) => current.map((tenant, tenantIndex) => tenantIndex === index ? { ...tenant, [field]: value } : tenant));
+  }
 
-  async function copyInvite() {
-    if (!inviteLink) return;
-    try {
-      await navigator.clipboard.writeText(inviteLink);
-      toast.success('Invite link copied to clipboard');
-    } catch (err) {
-      toast.error('Unable to copy invite link');
-    }
+  function setLeadTenant(index) {
+    setTenants((current) => current.map((tenant, tenantIndex) => ({ ...tenant, is_lead: tenantIndex === index })));
   }
 
   async function submit() {
     setLoading(true);
     try {
-      const result = await api('tenancies', { method: 'POST', body: JSON.stringify({ ...form, property_id: propertyId, rent_amount: parseFloat(form.rent_amount)||null, deposit_amount: parseFloat(form.deposit_amount)||null }) });
+      const result = await api('tenancies', { method: 'POST', body: JSON.stringify({ ...form, tenants, property_id: propertyId, rent_amount: parseFloat(form.rent_amount)||null, deposit_amount: parseFloat(form.deposit_amount)||null }) });
       toast.success('Tenancy created');
       if (result.warning) {
         toast.error(result.warning);
@@ -1080,16 +1084,24 @@ function TenancyDialog({ propertyId, onCreated }) {
       <DialogContent>
         <DialogHeader><DialogTitle>New tenancy</DialogTitle></DialogHeader>
         <div className="space-y-3">
-          <div>
-            <Label>Tenant email</Label>
-            <Input value={form.tenant_email} onChange={(e)=>setForm({...form,tenant_email:e.target.value})}/>
-            <p className="mt-2 text-sm text-slate-500 dark:text-slate-400">Enter the tenant's email to invite them and link the tenancy when they sign up.</p>
-            {inviteLink ? (
-              <div className="mt-3 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
-                <div className="text-sm text-slate-600 dark:text-slate-400 break-words">Invite link: <code className="font-mono text-xs text-slate-900 dark:text-slate-100">{inviteLink}</code></div>
-                <Button type="button" variant="outline" size="sm" onClick={copyInvite}>Copy invite link</Button>
+          <div className="space-y-3">
+            <div className="flex items-center justify-between">
+              <Label>Tenants</Label>
+              <Button type="button" variant="outline" size="sm" onClick={() => setTenants((current) => [...current, { first_name: '', last_name: '', email: '', is_lead: false }])}>Add tenant</Button>
+            </div>
+            {tenants.map((tenant, index) => (
+              <div key={index} className="rounded-lg border p-3 space-y-3">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div><Label>First name</Label><Input value={tenant.first_name} onChange={(e) => updateTenant(index, 'first_name', e.target.value)} required /></div>
+                  <div><Label>Last name</Label><Input value={tenant.last_name} onChange={(e) => updateTenant(index, 'last_name', e.target.value)} required /></div>
+                </div>
+                <div><Label>Email address</Label><Input type="email" value={tenant.email} onChange={(e) => updateTenant(index, 'email', e.target.value)} required /></div>
+                <div className="flex items-center justify-between gap-3">
+                  <label className="flex items-center gap-2 text-sm"><input type="radio" name="leadTenant" checked={tenant.is_lead} onChange={() => setLeadTenant(index)} /> Lead tenant</label>
+                  {tenants.length > 1 && <Button type="button" variant="ghost" size="sm" onClick={() => setTenants((current) => current.filter((_, tenantIndex) => tenantIndex !== index))}>Remove</Button>}
+                </div>
               </div>
-            ) : null}
+            ))}
           </div>
           <div className="grid grid-cols-2 gap-3">
             <div><Label>Start date</Label><Input type="date" value={form.start_date} onChange={(e)=>setForm({...form,start_date:e.target.value})}/></div>
@@ -2034,7 +2046,7 @@ function Dashboard({ user, profile, onSignOut, loc, updateLoc }) {
             <h1 className="text-2xl font-bold text-slate-900 dark:text-slate-100">{t('welcome', lang)}, {profile?.name || user.email.split('@')[0]}</h1>
             <p className="text-slate-600 dark:text-slate-400 text-sm">{t('dashboardSubtitle', lang)}</p>
           </div>
-          {planInfo && (
+          {planInfo && profile?.role === 'landlord' && (
             <>
               <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white/90 dark:bg-slate-900/90 px-4 py-3 shadow-sm text-sm text-slate-700 dark:text-slate-200">
                 <div className="font-semibold text-slate-900 dark:text-slate-100">Plan: {planInfo.plan}</div>
@@ -2622,7 +2634,8 @@ function App() {
     supabase.auth.getSession().then(({ data: { session } }) => {
       if (session) loadProfile();
       else {
-        const inviteEmail = new URLSearchParams(window.location.search).get('inviteEmail');
+        const inviteParams = new URLSearchParams(window.location.search);
+        const inviteEmail = inviteParams.get('inviteEmail');
         if (inviteEmail) {
           setAuthMode('signup');
           setView('auth');
