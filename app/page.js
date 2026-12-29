@@ -74,6 +74,18 @@ async function uploadToBucket(bucket, file) {
   return { path: filePath, url: data.publicUrl };
 }
 
+async function uploadPrivateEvidence(file) {
+  const { data: { session } } = await supabase.auth.getSession();
+  if (!session) throw new Error('Not authenticated');
+  const filePath = `${session.user.id}/${Date.now()}-${file.name.replace(/[^a-zA-Z0-9._-]/g, '_')}`;
+  const { error } = await supabase.storage.from('property-evidence').upload(filePath, file, {
+    contentType: file.type,
+    upsert: false,
+  });
+  if (error) throw error;
+  return filePath;
+}
+
 function Landing({ onGetStarted, onSignIn, loc, updateLoc }) {
   const lang = loc.language;
   const plan = useUserPlan();
@@ -112,7 +124,7 @@ function Landing({ onGetStarted, onSignIn, loc, updateLoc }) {
             <img src="https://images.unsplash.com/photo-1511452885600-a3d2c9148a31?crop=entropy&cs=srgb&fm=jpg&ixid=M3w4NjA1MDV8MHwxfHNlYXJjaHwxfHxwcm9wZXJ0eSUyMG1hbmFnZW1lbnR8ZW58MHx8fGJsdWV8MTc3ODg3OTEyNXww&ixlib=rb-4.1.0&q=85" alt="Properties" className="rounded-2xl shadow-2xl w-full h-[500px] object-cover"/>
             <div className="absolute -bottom-6 -left-6 bg-white dark:bg-slate-800 rounded-xl shadow-xl p-4 flex items-center gap-3 max-w-xs">
               <div className="h-10 w-10 rounded-full bg-green-100 text-green-600 flex items-center justify-center"><CheckCircle2 className="h-5 w-5"/></div>
-              <div><div className="text-sm font-semibold text-slate-900 dark:text-slate-100">Inventory generated</div><div className="text-xs text-slate-500">12 rooms · 84 items detected</div></div>
+              <div><div className="text-sm font-semibold text-slate-900 dark:text-slate-100">AI inventory preview</div><div className="text-xs text-slate-500">Example structured observations</div></div>
             </div>
           </div>
         </div>
@@ -127,7 +139,7 @@ function Landing({ onGetStarted, onSignIn, loc, updateLoc }) {
           </div>
           <div className="grid gap-4 md:grid-cols-3 mb-10 text-center">
             {[
-              {title:'Inventory & evidence in minutes', desc:'AI assists with room, item and damage observations from photos.'},
+              {title:'Inventory & evidence workflows', desc:'AI assists with room, item and damage observations from photos.'},
               {title:'Tenant-friendly workflows', desc:'Invite tenants, share documents and resolve disputes together.'},
               {title:'Landlord & tenant workflows', desc:'Keep landlords and tenants aligned with fast invites, shared records, and clear dispute tracking.'},
               {title:'Compliance tracking', desc:'Track contracts, rent dates and move-in records in one place.'},
@@ -164,12 +176,12 @@ function Landing({ onGetStarted, onSignIn, loc, updateLoc }) {
         <div className="container mx-auto px-6">
           <div className="text-center max-w-2xl mx-auto mb-14">
             <Badge className="mb-3 bg-brand-100 text-brand-700">How it works</Badge>
-            <h2 className="text-3xl md:text-4xl font-bold text-slate-900 dark:text-slate-100">From check-in to check-out, fully automated.</h2>
+            <h2 className="text-3xl md:text-4xl font-bold text-slate-900 dark:text-slate-100">A clearer tenancy record from check-in to check-out.</h2>
             <p className="mt-4 text-slate-600 dark:text-slate-400">Three steps. A clearer tenancy record.</p>
           </div>
           <div className="grid grid-cols-1 md:grid-cols-3 gap-6 max-w-5xl mx-auto">
             {[
-              {n:'01', t:'Add your property', d:'Sign up, add an address. Invite your tenant by email. Done in 60 seconds.'},
+              {n:'01', t:'Add your property', d:'Add a property address and invite your tenant by email.'},
               {n:'02', t:'Capture proof with AI', d:'Snap photos. Upload your contract PDF. AI generates inventories, reads contracts, and tracks compliance.'},
               {n:'03', t:'Build an evidence bundle', d:'When something goes wrong, AI organises your inventories, inspections, issues and contracts for human review.'},
             ].map((s, i) => (
@@ -190,15 +202,15 @@ function Landing({ onGetStarted, onSignIn, loc, updateLoc }) {
             <Badge className="mb-3 bg-brand-100 text-brand-700">Pricing</Badge>
             <h2 className="text-3xl md:text-4xl font-bold text-slate-900 dark:text-slate-100">Simple plans for every portfolio.</h2>
             <p className="mt-4 text-slate-600 dark:text-slate-400">Choose a plan that scales with your properties and gives you AI-backed proof, dispute tools and compliance in one place.</p>
-            <p className="mt-4 text-sm text-slate-500">All plans include secure tenancy storage, inventory export, tenant access and ongoing updates.</p>
+            <p className="mt-4 text-sm text-slate-500">Compare the features in each plan below. Promotional prices apply only while the launch offer is active.</p>
           </div>
           <div className="grid grid-cols-1 md:grid-cols-3 gap-6 max-w-5xl mx-auto">
             {(() => {
               const promotion = getPromotionConfig();
               return [
                 {name:'Free', price:'£0', period:'forever', features:['1 property', '10 AI runs / month', 'All AI tools', 'Multi-language UI', 'Community support'], cta:'Start free', highlight:false},
-                {name:'Pro', price:promotion.plans.pro.standardMonthlyAmount, promotionalPrice:promotion.plans.pro.promotionalMonthlyAmount, promotionEnabled:promotion.plans.pro.enabled, period:'/month, billed monthly', features:['Up to 10 properties', '200 AI runs / month', 'PDF inventory exports', 'AI Dispute Evidence Builder', 'Email tenants', 'Priority support'], cta:'Start Pro', highlight:true},
-                {name:'Business', price:promotion.plans.business.standardMonthlyAmount, promotionalPrice:promotion.plans.business.promotionalMonthlyAmount, promotionEnabled:promotion.plans.business.enabled, period:'/month, billed monthly', features:['Advanced property management', 'Custom reporting', 'Audit logs export', 'Custom compliance workflows', 'API access', 'Priority support'], cta:'Choose Business', highlight:false},
+                {name:'Pro', price:promotion.plans.pro.standardMonthlyAmount, promotionalPrice:promotion.plans.pro.promotionalMonthlyAmount, promotionEnabled:promotion.plans.pro.enabled, priceId:promotion.plans.pro.standardPriceId, period:'/month, billed monthly', features:['Up to 10 properties', '200 AI runs / month', 'Inventory PDF printing', 'AI Dispute Evidence Builder', 'Tenant invitations', 'Rent and compliance tools'], cta:'Start Pro', highlight:true},
+                {name:'Business', price:promotion.plans.business.standardMonthlyAmount, promotionalPrice:promotion.plans.business.promotionalMonthlyAmount, promotionEnabled:promotion.plans.business.enabled, priceId:promotion.plans.business.standardPriceId, period:'/month, billed monthly', features:['Configurable higher property limit', 'Property and tenancy hierarchy', 'AI-assisted property workflows', 'Rent ledger and receipts', 'Inspections and maintenance', 'Compliance tracking'], cta:'Choose Business', highlight:false},
               ];
             })().map((p, i) => (
               <Card key={i} className={`relative ${p.highlight ? 'border-brand-500 border-2 shadow-2xl md:scale-105' : 'border-slate-200 dark:border-slate-800'}`}>
@@ -223,7 +235,7 @@ function Landing({ onGetStarted, onSignIn, loc, updateLoc }) {
                           const res = await fetch('/api/stripe/create-checkout-session', {
                             method: 'POST',
                             headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${session.access_token}` },
-                            body: JSON.stringify({ price_id: process.env.NEXT_PUBLIC_STRIPE_PRICE_PRO })
+                            body: JSON.stringify({ price_id: p.priceId })
                           });
                           const { url, error } = await res.json();
                           if (error) throw new Error(error);
@@ -245,7 +257,7 @@ function Landing({ onGetStarted, onSignIn, loc, updateLoc }) {
                           const res = await fetch('/api/stripe/create-checkout-session', {
                             method: 'POST',
                             headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${session.access_token}` },
-                            body: JSON.stringify({ price_id: process.env.NEXT_PUBLIC_STRIPE_PRICE_BUSINESS })
+                            body: JSON.stringify({ price_id: p.priceId })
                           });
                           const { url, error } = await res.json();
                           if (error) throw new Error(error);
@@ -281,10 +293,10 @@ function Landing({ onGetStarted, onSignIn, loc, updateLoc }) {
           </div>
           <div className="grid grid-cols-2 gap-4">
             {[
-              {n:'£100M+', l:'Lost in unfair UK deposit deductions each year'},
-              {n:'67%', l:'Of tenants do not challenge — because they lack evidence'},
-              {n:'30s', l:'To generate a complete AI inventory with HomeProof'},
-              {n:'4.9★', l:'Average rating from our beta users'},
+              {n:'Tenancy records', l:'Organise photos, contracts and repair notes together.'},
+              {n:'AI assistance', l:'Create structured observations from photos and documents.'},
+              {n:'Shared workflows', l:'Connect landlord and tenant messages, documents and requests.'},
+              {n:'Plan options', l:'Start with the Free plan and choose a paid plan when needed.'},
             ].map((s, i) => (
               <div key={i} className="p-5 rounded-xl bg-white/5 backdrop-blur border border-white/10">
                 <div className="text-3xl font-black text-brand-500">{s.n}</div>
@@ -305,11 +317,11 @@ function Landing({ onGetStarted, onSignIn, loc, updateLoc }) {
           <div className="space-y-3">
             {[
               {q:'Is HomeProof legally binding evidence?', a:'No. HomeProof records documents and generates AI-assisted summaries. It does not verify facts or provide legal advice. Review outputs and seek qualified professional advice for disputes.'},
-              {q:'Do I need to be a landlord to use it?', a:'No — tenants get equal access to AI inventories, contract reading, damage detection, and dispute evidence. The platform is designed to be fair to both sides.'},
-              {q:'How does the AI work?', a:'We use OpenAI GPT-4o with Vision. Your data stays in your private Supabase workspace; we never train on your data.'},
-              {q:'Can I export my data?', a:'Yes. PDF export is built-in for inventories. Full data export is included in Pro and Business plans.'},
-              {q:'What countries does it support?', a:'The app works in 8 languages and 19 currencies. AI legal advice is most accurate for UK tenancies but adapts to your country when specified.'},
-              {q:'How secure is my data?', a:'Data is stored in Supabase with row-level security and server-side authorization. Authentication uses JWT sessions. Access controls and retention practices should be reviewed against your requirements.'},
+              {q:'Do I need to be a landlord to use it?', a:'Tenants can use their personal tenancy dashboard for rent, maintenance, inspections, shared documents, messages and notifications. Landlord AI tools are not currently part of tenant navigation.'},
+              {q:'How does the AI work?', a:'AI features process submitted photos or text to produce structured summaries and observations. Review all outputs before relying on them; they are not legal advice.'},
+              {q:'Can I export my data?', a:'Inventory PDF printing is available. A full account-data export is not currently offered.'},
+              {q:'What countries does it support?', a:'The interface offers multiple languages and currencies. Tenancy-law information is jurisdiction-specific and should be checked with a qualified professional.'},
+              {q:'How secure is my data?', a:'The application uses authenticated sessions and server-side access checks. For information about data processing and retention, review the Privacy Policy.'},
             ].map((f, i) => (
               <details key={i} className="group p-5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 [&_summary::-webkit-details-marker]:hidden">
                 <summary className="flex items-center justify-between cursor-pointer font-semibold text-slate-900 dark:text-slate-100">{f.q}<ArrowRight className="h-4 w-4 transition-transform group-open:rotate-90"/></summary>
@@ -749,6 +761,23 @@ function AIInventoryTool({ properties, loc }) {
   const [previews, setPreviews] = useState([]);
   const [loading, setLoading] = useState(false);
   const [result, setResult] = useState(null);
+  const [inventoryId, setInventoryId] = useState('');
+  const [savedInventories, setSavedInventories] = useState([]);
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    if (!propertyId) {
+      setSavedInventories([]);
+      return () => { active = false; };
+    }
+    api(`properties/${propertyId}`)
+      .then((response) => { if (active) setSavedInventories(response.inventories || []); })
+      .catch((error) => { if (active) toast.error(error.message || 'Unable to load saved inventories'); });
+    return () => { active = false; };
+  }, [propertyId]);
+
+  useEffect(() => () => previews.forEach((preview) => URL.revokeObjectURL(preview)), [previews]);
 
   function onFiles(e) {
     const arr = Array.from(e.target.files || []);
@@ -758,19 +787,36 @@ function AIInventoryTool({ properties, loc }) {
 
   async function generate() {
     if (!propertyId || files.length === 0) { toast.error('Pick a property and at least one photo'); return; }
-    setLoading(true); setResult(null);
+    setLoading(true); setResult(null); setInventoryId('');
     try {
       toast.info('Uploading photos...');
-      const uploaded = [];
-      for (const f of files) uploaded.push(await uploadToBucket('property-photos', f));
+      const photoPaths = [];
+      for (const f of files) photoPaths.push(await uploadPrivateEvidence(f));
       toast.info('AI is analyzing photos...');
       const { inventory } = await api('inventories/generate', {
         method: 'POST',
-        body: JSON.stringify({ property_id: propertyId, photo_urls: uploaded.map(u => u.url) }),
+        body: JSON.stringify({ property_id: propertyId, photo_paths: photoPaths }),
       });
       setResult(inventory.ai_inventory_json);
+      setInventoryId(inventory.id);
+      setSavedInventories((current) => [inventory, ...current.filter((saved) => saved.id !== inventory.id)]);
       toast.success('Inventory generated!');
     } catch (e) { toast.error(e.message); } finally { setLoading(false); }
+  }
+
+  async function saveReview() {
+    if (!inventoryId || !result) return;
+    setSaving(true);
+    try {
+      const { inventory } = await api(`inventories/${inventoryId}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ ai_inventory_json: result }),
+      });
+      setResult(inventory.ai_inventory_json);
+      setSavedInventories((current) => current.map((saved) => saved.id === inventory.id ? inventory : saved));
+      toast.success('Reviewed inventory saved');
+    } catch (error) { toast.error(error.message || 'Unable to save reviewed inventory'); }
+    finally { setSaving(false); }
   }
 
   const lang = loc?.language || 'en';
@@ -784,16 +830,38 @@ function AIInventoryTool({ properties, loc }) {
       <CardContent className="space-y-4">
         <div>
           <Label>{t('properties', lang)}</Label>
-          <Select value={propertyId} onValueChange={setPropertyId}>
+          <Select value={propertyId} onValueChange={(value) => {
+            setPropertyId(value);
+            setInventoryId('');
+            setResult(null);
+          }}>
             <SelectTrigger><SelectValue placeholder={t('selectProperty', lang)}/></SelectTrigger>
             <SelectContent>
               {properties.map(p => <SelectItem key={p.id} value={p.id}>{p.address_line1}{p.postcode ? `, ${p.postcode}` : ''}</SelectItem>)}
             </SelectContent>
           </Select>
         </div>
+        {savedInventories.length > 0 && (
+          <div>
+            <Label>Saved inventories</Label>
+            <Select value={inventoryId} onValueChange={(id) => {
+              const saved = savedInventories.find((inventory) => inventory.id === id);
+              if (saved) { setInventoryId(saved.id); setResult(saved.ai_inventory_json); }
+            }}>
+              <SelectTrigger><SelectValue placeholder="Choose a saved inventory"/></SelectTrigger>
+              <SelectContent>
+                {savedInventories.map((inventory) => (
+                  <SelectItem key={inventory.id} value={inventory.id}>
+                    {new Date(inventory.created_at).toLocaleDateString()} · {inventory.ai_inventory_json?.review_status || 'draft'}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </div>
+        )}
         <div>
           <Label>{t('photos', lang)}</Label>
-          <Input type="file" accept="image/*" multiple onChange={onFiles}/>
+          <Input type="file" accept="image/jpeg,image/png,image/webp" multiple onChange={onFiles}/>
         </div>
         {previews.length > 0 && (
           <div className="grid grid-cols-4 gap-2">{previews.map((u,i)=><img key={i} src={u} className="h-20 w-full object-cover rounded" alt=""/>)}</div>
@@ -802,32 +870,78 @@ function AIInventoryTool({ properties, loc }) {
           {loading ? <><Loader2 className="h-4 w-4 animate-spin mr-2"/>Generating...</> : <><Sparkles className="h-4 w-4 mr-2"/>{t('generateInventory', lang)}</>}
         </Button>
         {result && <>
+          <div className="rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900">
+            AI-generated observations are a draft, not verified evidence or a legal assessment. Review and correct each item before sharing or relying on it.
+          </div>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <Badge variant="outline">{result.review_status || 'draft'} · version {result.version || 1}</Badge>
+            <Button type="button" onClick={saveReview} disabled={saving || !inventoryId}>
+              {saving ? <><Loader2 className="h-4 w-4 animate-spin mr-2"/>Saving...</> : 'Save reviewed inventory'}
+            </Button>
+          </div>
           <div className="flex justify-end -mb-2"><PrintInventoryButton data={result} propertyAddress={selectedProperty?.address_line1}/></div>
-          <InventoryResult data={result}/>
+          <InventoryResult data={result} editable onChange={setResult}/>
         </>}
       </CardContent>
     </Card>
   );
 }
 
-function InventoryResult({ data }) {
+function InventoryResult({ data, editable = false, onChange = () => {} }) {
+  function updateRoom(roomIndex, field, value) {
+    onChange({ ...data, rooms: data.rooms.map((room, index) => index === roomIndex ? { ...room, [field]: value } : room) });
+  }
+  function updateItem(roomIndex, itemIndex, field, value) {
+    onChange({
+      ...data,
+      rooms: data.rooms.map((room, index) => index !== roomIndex ? room : {
+        ...room,
+        items: room.items.map((item, currentItemIndex) => currentItemIndex === itemIndex ? { ...item, [field]: value } : item),
+      }),
+    });
+  }
   return (
     <div className="mt-4 space-y-4 border-t pt-4">
-      {data.summary && <div className="p-3 rounded-lg bg-blue-50 text-sm text-blue-900"><strong>Summary:</strong> {data.summary}</div>}
+      {editable ? (
+        <div className="space-y-1">
+          <Label>Summary</Label>
+          <Textarea value={data.summary || ''} onChange={(event) => onChange({ ...data, summary: event.target.value })}/>
+        </div>
+      ) : data.summary && <div className="p-3 rounded-lg bg-blue-50 text-sm text-blue-900"><strong>Summary:</strong> {data.summary}</div>}
       {(data.rooms || []).map((room, i) => (
         <div key={i} className="border rounded-lg p-3">
           <div className="flex items-center justify-between mb-2">
-            <h4 className="font-semibold text-slate-900">{room.name}</h4>
+            {editable ? <Input aria-label={`Room ${i + 1} name`} value={room.name || ''} onChange={(event) => updateRoom(i, 'name', event.target.value)} className="max-w-xs font-semibold"/> : <h4 className="font-semibold text-slate-900">{room.name}</h4>}
             <div className="flex gap-1 text-xs">
-              {room.walls_condition && <Badge variant="outline">walls: {room.walls_condition}</Badge>}
-              {room.floor_condition && <Badge variant="outline">floor: {room.floor_condition}</Badge>}
+              {editable ? (
+                <>
+                  <Select value={room.walls_condition || 'unknown'} onValueChange={(value) => updateRoom(i, 'walls_condition', value)}>
+                    <SelectTrigger className="w-32"><SelectValue/></SelectTrigger>
+                    <SelectContent>{['excellent', 'good', 'fair', 'poor', 'damaged', 'unknown'].map((value) => <SelectItem key={value} value={value}>Walls: {value}</SelectItem>)}</SelectContent>
+                  </Select>
+                  <Select value={room.floor_condition || 'unknown'} onValueChange={(value) => updateRoom(i, 'floor_condition', value)}>
+                    <SelectTrigger className="w-32"><SelectValue/></SelectTrigger>
+                    <SelectContent>{['excellent', 'good', 'fair', 'poor', 'damaged', 'unknown'].map((value) => <SelectItem key={value} value={value}>Floor: {value}</SelectItem>)}</SelectContent>
+                  </Select>
+                </>
+              ) : (
+                <>
+                  {room.walls_condition && <Badge variant="outline">walls: {room.walls_condition}</Badge>}
+                  {room.floor_condition && <Badge variant="outline">floor: {room.floor_condition}</Badge>}
+                </>
+              )}
             </div>
           </div>
-          {room.overall_notes && <p className="text-xs text-slate-600 mb-2">{room.overall_notes}</p>}
+          {editable ? <Textarea aria-label={`${room.name} notes`} value={room.overall_notes || ''} onChange={(event) => updateRoom(i, 'overall_notes', event.target.value)} className="mb-2"/> : room.overall_notes && <p className="text-xs text-slate-600 mb-2">{room.overall_notes}</p>}
           <table className="w-full text-sm">
             <thead><tr className="text-left text-slate-500 text-xs"><th className="py-1">Item</th><th>Qty</th><th>Condition</th><th>Notes</th></tr></thead>
             <tbody>{(room.items||[]).map((it,j) => (
-              <tr key={j} className="border-t"><td className="py-1.5">{it.item}</td><td>{it.quantity}</td><td><ConditionBadge c={it.condition}/></td><td className="text-slate-600 text-xs">{it.notes}</td></tr>
+              <tr key={j} className="border-t">
+                <td className="py-1.5">{editable ? <Input aria-label={`Item ${j + 1}`} value={it.item || ''} onChange={(event) => updateItem(i, j, 'item', event.target.value)}/> : it.item}</td>
+                <td>{editable ? <Input aria-label={`Item ${j + 1} quantity`} type="number" min="0" value={it.quantity ?? ''} onChange={(event) => updateItem(i, j, 'quantity', event.target.value === '' ? '' : Number(event.target.value))}/> : it.quantity}</td>
+                <td>{editable ? <Select value={it.condition || 'unknown'} onValueChange={(value) => updateItem(i, j, 'condition', value)}><SelectTrigger className="w-32"><SelectValue/></SelectTrigger><SelectContent>{['excellent', 'good', 'fair', 'poor', 'damaged', 'unknown'].map((value) => <SelectItem key={value} value={value}>{value}</SelectItem>)}</SelectContent></Select> : <ConditionBadge c={it.condition}/>}</td>
+                <td className="text-slate-600 text-xs">{editable ? <Input aria-label={`Item ${j + 1} notes`} value={it.notes || ''} onChange={(event) => updateItem(i, j, 'notes', event.target.value)}/> : it.notes}</td>
+              </tr>
             ))}</tbody>
           </table>
         </div>
@@ -1774,6 +1888,148 @@ function RentLedgerTab({ api }) {
   </CardContent></Card>;
 }
 
+function LandlordTenanciesTab({ api, properties, onChanged }) {
+  const [tenancies, setTenancies] = useState([]);
+  const [loading, setLoading] = useState(true);
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    try {
+      const result = await api('tenancies');
+      setTenancies(result.tenancies || []);
+    } catch (error) {
+      toast.error(error.message || 'Unable to load tenancies');
+    } finally {
+      setLoading(false);
+    }
+  }, [api]);
+
+  useEffect(() => { load(); }, [load]);
+
+  async function endTenancy(tenancy) {
+    if (!window.confirm('End this tenancy today? This will close its active room assignments.')) return;
+    try {
+      const today = new Date().toISOString().slice(0, 10);
+      await api(`tenancies/${tenancy.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ status: 'ended', end_date: today }),
+      });
+      toast.success('Tenancy ended');
+      await load();
+      onChanged();
+    } catch (error) {
+      toast.error(error.message || 'Unable to end tenancy');
+    }
+  }
+
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle>Tenancies</CardTitle>
+        <CardDescription>Review current and historical tenancies for your properties.</CardDescription>
+      </CardHeader>
+      <CardContent className="space-y-4">
+        {properties.map((property) => (
+          <div key={property.id} className="flex items-center justify-between gap-3 rounded-lg border p-3">
+            <div className="text-sm font-medium">{property.name || property.address_line1}</div>
+            <TenancyDialog propertyId={property.id} buildingId={property.building_id} onCreated={() => { load(); onChanged(); }} />
+          </div>
+        ))}
+        {loading ? (
+          <div className="flex justify-center py-8"><Loader2 className="h-5 w-5 animate-spin"/></div>
+        ) : tenancies.length === 0 ? (
+          <p className="py-6 text-center text-sm text-slate-500">No tenancies recorded yet.</p>
+        ) : (
+          <div className="space-y-3">
+            {tenancies.map((tenancy) => (
+              <div key={tenancy.id} className="rounded-lg border p-4">
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div>
+                    <div className="font-semibold">{tenancy.property_label || tenancy.building_label || 'Building tenancy'}</div>
+                    <div className="text-sm text-slate-600">
+                      {(tenancy.occupants || []).map((occupant) => occupant.email).filter(Boolean).join(', ') || tenancy.tenant_email || 'Tenant not linked'}
+                    </div>
+                    <div className="mt-1 text-xs capitalize text-slate-500">
+                      {tenancy.scope?.replace('_', ' ') || 'property'} · {tenancy.start_date || 'Start date not set'} – {tenancy.end_date || 'Open'}
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <Badge variant={tenancy.status === 'active' ? 'default' : 'outline'}>{tenancy.status || 'active'}</Badge>
+                    {tenancy.status === 'active' && (
+                      <Button type="button" size="sm" variant="outline" onClick={() => endTenancy(tenancy)}>End tenancy</Button>
+                    )}
+                  </div>
+                </div>
+                {tenancy.rent_amount != null && (
+                  <div className="mt-2 text-sm text-slate-600">Rent: £{tenancy.rent_amount} / {tenancy.rent_frequency || 'monthly'}</div>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+      </CardContent>
+    </Card>
+  );
+}
+
+function LandlordTenantsTab({ api }) {
+  const [invitations, setInvitations] = useState([]);
+  const [loading, setLoading] = useState(true);
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    try {
+      const result = await api('invitations');
+      setInvitations(result.invitations || []);
+    } catch (error) {
+      toast.error(error.message || 'Unable to load tenants');
+    } finally {
+      setLoading(false);
+    }
+  }, [api]);
+
+  useEffect(() => { load(); }, [load]);
+
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle>Tenants and invitations</CardTitle>
+        <CardDescription>Tenant access is created from a tenancy invitation.</CardDescription>
+      </CardHeader>
+      <CardContent>
+        {loading ? (
+          <div className="flex justify-center py-8"><Loader2 className="h-5 w-5 animate-spin"/></div>
+        ) : invitations.length === 0 ? (
+          <p className="py-6 text-center text-sm text-slate-500">No tenant invitations yet. Create a tenancy to invite a tenant.</p>
+        ) : (
+          <div className="space-y-3">
+            {invitations.map((invitation) => (
+              <div key={invitation.id} className="flex flex-wrap items-start justify-between gap-3 rounded-lg border p-4">
+                <div>
+                  <div className="font-semibold">{invitation.tenant_name}</div>
+                  <div className="text-sm text-slate-600">{invitation.email}</div>
+                  <div className="mt-1 text-xs text-slate-500">
+                    {invitation.property?.name || 'Building tenancy'} · email {invitation.email_status}
+                  </div>
+                  {invitation.rooms?.length > 0 && (
+                    <div className="mt-1 text-xs text-slate-500">
+                      Rooms: {invitation.rooms.map((room) => room.name).join(', ')}
+                    </div>
+                  )}
+                  {invitation.expires_at && invitation.status === 'pending' && (
+                    <div className="mt-1 text-xs text-slate-500">Expires {new Date(invitation.expires_at).toLocaleDateString()}</div>
+                  )}
+                </div>
+                <Badge variant={invitation.status === 'accepted' ? 'default' : 'outline'}>{invitation.status}</Badge>
+              </div>
+            ))}
+          </div>
+        )}
+      </CardContent>
+    </Card>
+  );
+}
+
 function StatCard({ icon: Icon, label, value, color }) {
   return (
     <Card className="border-slate-200">
@@ -2022,6 +2278,7 @@ function PropertyGalleryTab({ properties }) {
 function PaymentsTab({ api, profile, properties }) {
   const [payments, setPayments] = useState([]);
   const [loading, setLoading] = useState(true);
+  const [tenancies, setTenancies] = useState([]);
   const [form, setForm] = useState({ tenancy_id: '', amount: '', payment_date: '', reference: '', proof_text: '' });
   const [saving, setSaving] = useState(false);
 
@@ -2035,6 +2292,33 @@ function PaymentsTab({ api, profile, properties }) {
   }, [api]);
 
   useEffect(() => { load(); }, [load]);
+
+  useEffect(() => {
+    if (profile?.role !== 'tenant') {
+      setTenancies([]);
+      return undefined;
+    }
+
+    let active = true;
+    (async () => {
+      try {
+        const details = await Promise.all(properties.map((property) => api(`properties/${property.id}`)));
+        const linkedTenancies = details.flatMap((detail) => (
+          (detail.tenancies || [])
+            .filter((tenancy) => tenancy.status === 'active')
+            .map((tenancy) => ({
+              ...tenancy,
+              property_label: detail.property?.name || detail.property?.address_line1 || 'Property',
+            }))
+        ));
+        if (active) setTenancies(linkedTenancies);
+      } catch (error) {
+        if (active) toast.error(error.message || 'Unable to load your tenancies');
+      }
+    })();
+
+    return () => { active = false; };
+  }, [api, profile?.role, properties]);
 
   async function submitPayment() {
     if (!form.tenancy_id || !form.amount) { toast.error('Tenancy and amount required'); return; }
@@ -2063,19 +2347,45 @@ function PaymentsTab({ api, profile, properties }) {
     <Card>
       <CardHeader>
         <CardTitle>Payments</CardTitle>
-        <CardDescription>Upload proof of payment and approve tenant payment claims.</CardDescription>
+        <CardDescription>
+          {profile?.role === 'tenant'
+            ? 'Submit a payment record for one of your active tenancies.'
+            : 'Review tenant payment records. Approval records a landlord confirmation; it does not verify a bank transfer.'}
+        </CardDescription>
       </CardHeader>
       <CardContent>
-        <div className="grid gap-4 mb-6">
-          <div><Label>Tenancy ID</Label><Input value={form.tenancy_id} onChange={(e) => setForm({ ...form, tenancy_id: e.target.value })} placeholder="Enter tenancy ID" /></div>
-          <div><Label>Amount</Label><Input type="number" value={form.amount} onChange={(e) => setForm({ ...form, amount: e.target.value })} placeholder="Amount in GBP" /></div>
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-            <div><Label>Payment date</Label><Input type="date" value={form.payment_date} onChange={(e) => setForm({ ...form, payment_date: e.target.value })} /></div>
-            <div><Label>Reference</Label><Input value={form.reference} onChange={(e) => setForm({ ...form, reference: e.target.value })} placeholder="Bank ref or invoice ref" /></div>
+        {profile?.role === 'tenant' && (
+          <div className="grid gap-4 mb-6">
+            {tenancies.length === 0 ? (
+              <p className="text-sm text-slate-500">No active tenancy is available for a payment record.</p>
+            ) : (
+              <>
+                <div>
+                  <Label>Tenancy</Label>
+                  <Select value={form.tenancy_id} onValueChange={(tenancy_id) => setForm({ ...form, tenancy_id })}>
+                    <SelectTrigger><SelectValue placeholder="Choose your tenancy"/></SelectTrigger>
+                    <SelectContent>
+                      {tenancies.map((tenancy) => (
+                        <SelectItem key={tenancy.id} value={tenancy.id}>
+                          {tenancy.property_label} · {tenancy.scope?.replace('_', ' ') || 'property'}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+                <div><Label>Amount (£)</Label><Input type="number" min="0.01" step="0.01" value={form.amount} onChange={(e) => setForm({ ...form, amount: e.target.value })} /></div>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  <div><Label>Payment date</Label><Input type="date" value={form.payment_date} onChange={(e) => setForm({ ...form, payment_date: e.target.value })} /></div>
+                  <div><Label>Reference (optional)</Label><Input value={form.reference} onChange={(e) => setForm({ ...form, reference: e.target.value })} /></div>
+                </div>
+                <div><Label>Payment note (optional)</Label><Textarea rows={3} value={form.proof_text} onChange={(e) => setForm({ ...form, proof_text: e.target.value })} /></div>
+                <Button onClick={submitPayment} disabled={saving || !tenancies.some((tenancy) => tenancy.id === form.tenancy_id)} className="bg-brand-500 hover:bg-brand-600 text-white">
+                  {saving ? 'Submitting...' : 'Submit payment record'}
+                </Button>
+              </>
+            )}
           </div>
-          <div><Label>Proof text</Label><Textarea rows={3} value={form.proof_text} onChange={(e) => setForm({ ...form, proof_text: e.target.value })} placeholder="Paste bank text, receipt notes or payment description" /></div>
-          <Button onClick={submitPayment} disabled={saving} className="bg-brand-500 hover:bg-brand-600 text-white">{saving ? 'Uploading...' : 'Upload payment proof'}</Button>
-        </div>
+        )}
         {loading ? <div className="text-center py-8 text-slate-500"><Loader2 className="inline-block h-5 w-5 animate-spin mr-2"/>Loading payments...</div>
           : payments.length === 0 ? <div className="text-center py-8 text-slate-500">No payment records yet.</div>
           : <div className="space-y-3">{payments.map((payment) => (
@@ -2264,36 +2574,42 @@ function Dashboard({ user, profile, onSignOut, loc, updateLoc }) {
       : profile?.role;
 
   const loadPlanInfo = useCallback(async () => {
+    if (profile?.role !== 'landlord') return;
     try {
       const plan = await api('user/plan');
       setPlanInfo(plan);
     } catch (e) {
       console.error('Failed to load plan info', e);
     }
-  }, []);
+  }, [profile?.role]);
 
   const loadAll = useCallback(async () => {
     try {
-      const [pr, iss, comp] = await Promise.all([
-        api('properties').catch(() => ({ properties: [] })),
-        api('issues').catch(() => ({ issues: [] })),
-        api('compliance').catch(() => ({ compliance: [] })),
-      ]);
+      const pr = await api('properties');
       setProperties(pr.properties || []);
-      let totalTen = 0;
-      for (const p of pr.properties || []) {
-        try { const r = await api(`properties/${p.id}`); totalTen += (r.tenancies || []).length; } catch {}
+      if (profile?.role === 'landlord') {
+        const [iss, comp, propertyDetails] = await Promise.all([
+          api('issues'),
+          api('compliance'),
+          Promise.all((pr.properties || []).map((property) => api(`properties/${property.id}`))),
+        ]);
+        const totalTenancies = propertyDetails.reduce((total, detail) => total + (detail.tenancies || []).length, 0);
+        const openIssues = (iss.issues || []).filter((issue) => issue.status !== 'closed').length;
+        const expiringCompliance = (comp.compliance || []).filter((item) => {
+          if (!item.expiry_date) return false;
+          const daysUntilExpiry = Math.ceil((new Date(item.expiry_date) - new Date()) / (1000 * 60 * 60 * 24));
+          return daysUntilExpiry < 60;
+        }).length;
+        setStats({
+          properties: (pr.properties || []).length,
+          tenancies: totalTenancies,
+          openIssues,
+          expiringCompliance,
+        });
       }
-      const openIssues = (iss.issues || []).filter(i => i.status !== 'closed').length;
-      const expiring = (comp.compliance || []).filter(c => {
-        if (!c.expiry_date) return false;
-        const d = Math.ceil((new Date(c.expiry_date) - new Date()) / (1000 * 60 * 60 * 24));
-        return d < 60;
-      }).length;
-      setStats({ properties: (pr.properties || []).length, tenancies: totalTen, openIssues, expiringCompliance: expiring });
     } catch (e) { toast.error(e.message); }
     setLoading(false);
-  }, []);
+  }, [profile?.role]);
   useEffect(() => { loadAll(); loadPlanInfo(); }, [loadAll, loadPlanInfo]);
 
   return (
@@ -2367,30 +2683,28 @@ function Dashboard({ user, profile, onSignOut, loc, updateLoc }) {
           )}
         </div>
 
-        {profile?.role === 'landlord' && <div className="grid grid-cols-2 md:grid-cols-4 gap-3 mb-6">
-          <StatCard icon={Building2} label={t('properties', lang)} value={stats.properties} color="bg-blue-100 text-brand-600"/>
-          <StatCard icon={Home} label={t('activeTenancies', lang)} value={stats.tenancies} color="bg-indigo-100 text-indigo-600"/>
-          <StatCard icon={Wrench} label={t('openIssues', lang)} value={stats.openIssues} color="bg-emerald-100 text-emerald-600"/>
-          <StatCard icon={ShieldCheck} label={t('expiringIn60', lang)} value={stats.expiringCompliance} color="bg-rose-100 text-rose-600"/>
-        </div>}
-
-        <Tabs defaultValue={profile?.role === 'landlord' ? 'properties' : 'tenant-dashboard'}>
+        <Tabs defaultValue={profile?.role === 'landlord' ? 'dashboard' : 'tenant-dashboard'}>
           <TabsList className="mb-6 flex-wrap h-auto">
             {profile?.role === 'landlord' ? (
               <>
-                <TabsTrigger value="properties"><Home className="h-4 w-4 mr-2"/>Dashboard</TabsTrigger>
+                <TabsTrigger value="dashboard"><Home className="h-4 w-4 mr-2"/>Dashboard</TabsTrigger>
                 <TabsTrigger value="properties"><Building2 className="h-4 w-4 mr-2"/>Properties</TabsTrigger>
                 <TabsTrigger value="tenancies"><FileText className="h-4 w-4 mr-2"/>Tenancies</TabsTrigger>
-                <TabsTrigger value="profile"><Mail className="h-4 w-4 mr-2"/>Tenants</TabsTrigger>
+                <TabsTrigger value="tenants"><Mail className="h-4 w-4 mr-2"/>Tenants</TabsTrigger>
                 <TabsTrigger value="rent-ledger"><Calendar className="h-4 w-4 mr-2"/>Rent &amp; Payments</TabsTrigger>
                 <TabsTrigger value="inspections"><Camera className="h-4 w-4 mr-2"/>Inspections</TabsTrigger>
                 <TabsTrigger value="maintenance"><Wrench className="h-4 w-4 mr-2"/>Maintenance</TabsTrigger>
                 <TabsTrigger value="documents"><FileText className="h-4 w-4 mr-2"/>Documents</TabsTrigger>
                 <TabsTrigger value="compliance"><ShieldCheck className="h-4 w-4 mr-2"/>Compliance</TabsTrigger>
                 <TabsTrigger value="inventory"><Bot className="h-4 w-4 mr-2"/>AI Tools</TabsTrigger>
+                <TabsTrigger value="contract"><FileText className="h-4 w-4 mr-2"/>Contract analysis</TabsTrigger>
+                <TabsTrigger value="damage"><Camera className="h-4 w-4 mr-2"/>Damage comparison</TabsTrigger>
+                <TabsTrigger value="rent"><Calendar className="h-4 w-4 mr-2"/>Rent estimates</TabsTrigger>
+                <TabsTrigger value="copilot"><Bot className="h-4 w-4 mr-2"/>AI Co-Pilot</TabsTrigger>
+                <TabsTrigger value="disputes"><FileText className="h-4 w-4 mr-2"/>Disputes</TabsTrigger>
                 <TabsTrigger value="chat"><MessageSquare className="h-4 w-4 mr-2"/>Messages</TabsTrigger>
                 <TabsTrigger value="notifications"><Bell className="h-4 w-4 mr-2"/>Notifications</TabsTrigger>
-                <TabsTrigger value="profile"><Mail className="h-4 w-4 mr-2"/>Settings</TabsTrigger>
+                <TabsTrigger value="settings"><Mail className="h-4 w-4 mr-2"/>Settings</TabsTrigger>
               </>
             ) : (
               <>
@@ -2407,9 +2721,19 @@ function Dashboard({ user, profile, onSignOut, loc, updateLoc }) {
               </>
             )}
           </TabsList>
+          {profile?.role === 'landlord' && (
+            <TabsContent value="dashboard">
+              <div className="grid grid-cols-2 md:grid-cols-4 gap-3 mb-6">
+                <StatCard icon={Building2} label={t('properties', lang)} value={stats.properties} color="bg-blue-100 text-brand-600"/>
+                <StatCard icon={Home} label={t('activeTenancies', lang)} value={stats.tenancies} color="bg-indigo-100 text-indigo-600"/>
+                <StatCard icon={Wrench} label={t('openIssues', lang)} value={stats.openIssues} color="bg-emerald-100 text-emerald-600"/>
+                <StatCard icon={ShieldCheck} label={t('expiringIn60', lang)} value={stats.expiringCompliance} color="bg-rose-100 text-rose-600"/>
+              </div>
+            </TabsContent>
+          )}
           <TabsContent value="properties">
             <div className="flex items-center justify-between mb-4">
-              <h2 className="text-lg font-semibold">{t('properties', lang)}</h2>
+              <h2 className="text-lg font-semibold">{profile?.role === 'tenant' ? 'My Property' : t('properties', lang)}</h2>
               {profile?.role === 'landlord' && (
                 <div className="flex flex-wrap items-center gap-3">
                   <PropertyCreateDialog onCreated={loadAll} planInfo={planInfo} currentCount={properties.length}/>
@@ -2418,13 +2742,30 @@ function Dashboard({ user, profile, onSignOut, loc, updateLoc }) {
                 </div>
               )}
             </div>
-{t('aiDamage', lang)}</TabsTrigger>}
-{t('aiRent', lang)}</TabsTrigger>}
-{t('aiCopilot', lang)}</TabsTrigger>}
-{t('issues', lang)}</TabsTrigger>
-{t('audit', lang) || 'Audit'}</TabsTrigger>}
-{t('compliance', lang)}</TabsTrigger>}
+            {loading ? (
+              <div className="flex items-center justify-center py-12 text-slate-500"><Loader2 className="h-5 w-5 animate-spin mr-2"/>Loading...</div>
+            ) : properties.length === 0 ? (
+              <Card><CardContent className="py-12 text-center text-slate-500">
+                <Building2 className="h-12 w-12 mx-auto mb-3 text-slate-300"/>
+                <p>{profile?.role === 'landlord' ? 'No properties yet. Add your first one above.' : 'You have no linked property yet. Ask your landlord to add you to a tenancy.'}</p>
+              </CardContent></Card>
+            ) : (
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+                {properties.map((property) => <PropertyCard key={property.id} property={property} onChanged={loadAll} loc={loc} profile={profile}/>)}
+              </div>
+            )}
+          </TabsContent>
 
+          {profile?.role === 'landlord' && (
+            <>
+              <TabsContent value="tenancies">
+                <LandlordTenanciesTab api={api} properties={properties} onChanged={loadAll} />
+              </TabsContent>
+              <TabsContent value="tenants">
+                <LandlordTenantsTab api={api} />
+              </TabsContent>
+            </>
+          )}
           <TabsContent value="inventory"><AIInventoryTool properties={properties} loc={loc}/></TabsContent>
           <TabsContent value="contract"><AIContractTool properties={properties}/></TabsContent>
           <TabsContent value="damage"><AIDamageDetector properties={properties} loc={loc}/></TabsContent>
@@ -2434,18 +2775,22 @@ function Dashboard({ user, profile, onSignOut, loc, updateLoc }) {
           <TabsContent value="applications"><ApplicationsTab api={api} profile={profile} properties={properties} /></TabsContent>
           <TabsContent value="links"><PropertyLinksTab api={api} properties={properties} /></TabsContent>
           <TabsContent value="gallery"><PropertyGalleryTab properties={properties} /></TabsContent>
-          <TabsContent value="payments"><PaymentsTab api={api} profile={profile} properties={properties} /></TabsContent>
-          <TabsContent value="receipts"><ReceiptsTab api={api} profile={profile} /></TabsContent>
           <TabsContent value="chat"><ChatTab api={api} profile={profile} properties={properties} /></TabsContent>
           <TabsContent value="notifications"><NotificationsTab api={api}/></TabsContent>
           <TabsContent value="tenant-dashboard"><TenantPersonalDashboard api={api}/></TabsContent>
           <TabsContent value="tenant-tenancy"><TenantPersonalDashboard api={api}/></TabsContent>
           <TabsContent value="inspections"><InspectionsTab api={api}/></TabsContent>
-          <TabsContent value="rent-ledger"><RentLedgerTab api={api}/></TabsContent>
+          <TabsContent value="rent-ledger">
+            <div className="space-y-4">
+              <RentLedgerTab api={api}/>
+              <ReceiptsTab api={api} profile={profile}/>
+              <PaymentsTab api={api} profile={profile} properties={properties}/>
+            </div>
+          </TabsContent>
           <TabsContent value="documents"><DocumentsTab api={api} profile={profile} properties={properties} /></TabsContent>
           <TabsContent value="maintenance"><MaintenanceTab api={api} profile={profile} properties={properties} /></TabsContent>
-          <TabsContent value="receipts"><ReceiptsTab api={api} profile={profile} /></TabsContent>
-          <TabsContent value="profile"><ProfileTab api={api} profile={profile} /></TabsContent>
+          {profile?.role === 'tenant' && <TabsContent value="profile"><ProfileTab api={api} profile={profile} /></TabsContent>}
+          {profile?.role === 'landlord' && <TabsContent value="settings"><ProfileTab api={api} profile={profile} /></TabsContent>}
           <TabsContent value="issues"><IssuesTab properties={properties} profile={profile}/></TabsContent>
           {profile?.role === 'landlord' && <TabsContent value="compliance"><ComplianceTab properties={properties}/></TabsContent>}
           {profile?.role === 'landlord' && <TabsContent value="audit"><AuditLogTab api={api}/></TabsContent>}

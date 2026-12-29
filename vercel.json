@@ -11,5 +11,11 @@
       "src": "/(.*)",
       "dest": "/$1"
     }
+  ],
+  "crons": [
+    {
+      "path": "/api/cron/expire-room-assignments",
+      "schedule": "15 0 * * *"
+    }
   ]
 }

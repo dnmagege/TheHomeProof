@@ -45,7 +45,7 @@ export default function UpgradePage() {
       name: 'Free',
       price: '£0',
       period: 'forever',
-      features: ['1 property', '10 AI runs / month', 'All AI tools', 'Multi-language UI', 'Community support'],
+      features: ['1 property', '10 AI runs / month', 'AI-assisted property workflows', 'Property and tenancy records'],
       ctaText: 'Start free',
       action: 'home',
     },
@@ -54,8 +54,9 @@ export default function UpgradePage() {
       price: promotion.plans.pro.standardMonthlyAmount,
       promotionalPrice: promotion.plans.pro.promotionalMonthlyAmount,
       promotionEnabled: promotion.plans.pro.enabled,
+      priceId: promotion.plans.pro.standardPriceId,
       period: '/month, billed monthly',
-      features: ['Up to 10 properties', '200 AI runs / month', 'PDF inventory exports', 'AI Dispute Evidence Builder', 'Email tenants', 'Priority support'],
+      features: ['Up to 10 properties', '200 AI runs / month', 'Inventory PDF printing', 'AI Dispute Evidence Builder', 'Tenant invitations', 'Rent and compliance tools'],
       ctaText: 'Upgrade to Pro',
       action: 'pro',
     },
@@ -64,8 +65,9 @@ export default function UpgradePage() {
       price: promotion.plans.business.standardMonthlyAmount,
       promotionalPrice: promotion.plans.business.promotionalMonthlyAmount,
       promotionEnabled: promotion.plans.business.enabled,
+      priceId: promotion.plans.business.standardPriceId,
       period: '/month, billed monthly',
-      features: ['Advanced property management', 'Custom reporting', 'Audit logs export', 'Custom compliance workflows', 'API access', 'Priority support'],
+      features: ['Configurable higher property limit', 'Property and tenancy hierarchy', 'AI-assisted property workflows', 'Rent ledger and receipts', 'Inspections and maintenance', 'Compliance tracking'],
       ctaText: 'Upgrade to Business',
       action: 'business',
     },
@@ -76,7 +78,7 @@ export default function UpgradePage() {
       <div className="container mx-auto px-6">
         <div className="max-w-3xl mx-auto text-center mb-12">
           <Badge className="mb-3 bg-brand-100 text-brand-700">Pricing</Badge>
-          <h1 className="text-4xl md:text-5xl font-bold text-slate-900 dark:text-slate-100">Choose a plan to unlock more properties.</h1>
+          <h1 className="text-4xl md:text-5xl font-bold text-slate-900 dark:text-slate-100">Choose a plan for your portfolio.</h1>
           <p className="mt-4 text-slate-600 dark:text-slate-400">Select the plan that fits your portfolio, then complete checkout to upgrade instantly.</p>
           <p className="mt-4 text-sm text-slate-500">If you already have an account, make sure you're signed in before checking out.</p>
         </div>
@@ -104,11 +106,11 @@ export default function UpgradePage() {
                   ))}
                 </ul>
                 {plan.action === 'pro' ? (
-                  <Button type="button" className="w-full bg-brand-500 hover:bg-brand-600 text-white" onClick={() => handleCheckout(process.env.NEXT_PUBLIC_STRIPE_PRICE_PRO)}>
+                  <Button type="button" className="w-full bg-brand-500 hover:bg-brand-600 text-white" onClick={() => handleCheckout(plan.priceId)}>
                     {plan.ctaText}
                   </Button>
                 ) : plan.action === 'business' ? (
-                  <Button type="button" className="w-full bg-brand-500 hover:bg-brand-600 text-white" onClick={() => handleCheckout(process.env.NEXT_PUBLIC_STRIPE_PRICE_BUSINESS)}>
+                  <Button type="button" className="w-full bg-brand-500 hover:bg-brand-600 text-white" onClick={() => handleCheckout(plan.priceId)}>
                     {plan.ctaText}
                   </Button>
                 ) : (

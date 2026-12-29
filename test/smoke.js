@@ -68,8 +68,9 @@ async function request({ method, path, body, expectedStatus }) {
   const json = (() => {
     try { return JSON.parse(text); } catch { return null; }
   })();
-  if (res.status !== expectedStatus) {
-    throw new Error(`Expected ${method} ${path} to return ${expectedStatus} but got ${res.status}. Response: ${text}`);
+  const expectedStatuses = Array.isArray(expectedStatus) ? expectedStatus : [expectedStatus];
+  if (!expectedStatuses.includes(res.status)) {
+    throw new Error(`Expected ${method} ${path} to return ${expectedStatuses.join(' or ')} but got ${res.status}. Response: ${text}`);
   }
   return { status: res.status, body: json || text };
 }
@@ -79,6 +80,7 @@ async function runTests() {
     { method: 'GET', path: '/api', expectedStatus: 200 },
     { method: 'OPTIONS', path: '/api/auth/recover', expectedStatus: 200 },
     { method: 'POST', path: '/api/auth/recover', body: {}, expectedStatus: 400 },
+    { method: 'GET', path: '/api/cron/expire-room-assignments', expectedStatus: [401, 503] },
     { method: 'GET', path: '/reset-password', expectedStatus: 200 },
   ];
 
