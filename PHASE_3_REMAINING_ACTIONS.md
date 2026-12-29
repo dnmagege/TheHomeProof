@@ -14,12 +14,12 @@ Date: 2026-12-29
 - Test same-property room-tenancy isolation and joint-occupant visibility.
 - Attempt direct URL/API access to another landlord's property and another tenant's tenancy/document/message/payment/receipt.
 - Correct the overly broad document, payment and message policies after the intended authorization rules are confirmed.
-- Review and staging-test `supabase_scope_and_expiry_fix_migration.sql`, which replaces legacy scope predicates and adds a service-only overdue-assignment RPC; it has not been applied.
-- Configure and verify the daily Vercel Cron call with `CRON_SECRET` only after the migration is approved and available in staging.
-- Review and stage-test `supabase_private_inventory_storage_migration.sql`; this covers new inventory evidence only. Define migration/access rules for existing public property photos and other public buckets before changing their visibility.
+- `tenancy_scope_room_expiry_fix` is applied to the connected Supabase project. Catalog checks confirm the intended triggers and service-role-only expiry RPC; room-status mismatch counts remain zero. No staging or authenticated behavior test was available.
+- Configure and verify the daily Vercel Cron call with `CRON_SECRET`; no Vercel settings or scheduled invocation have been verified.
+- `private_inventory_evidence_bucket` is applied and verified private with owner-folder policies. This covers new inventory evidence only; existing public property photos and other public buckets still need an access plan.
 - Run invitation, notification, maintenance, document sharing, rent approval/receipt, and inspection workflows.
 - Fix only gaps confirmed by results; do not apply migrations or alter data without approval.
 
 ## Current limitation
 
-No authenticated or destructive tests were run. One approved targeted data update was applied; no migrations were applied.
+No authenticated workflow tests were run. One approved targeted assignment update and the two explicitly approved additive migrations were applied to the connected Supabase project. No Vercel deployment or production setting was changed.

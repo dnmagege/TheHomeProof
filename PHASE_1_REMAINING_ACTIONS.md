@@ -1,7 +1,7 @@
 # Phase 1 - Remaining Actions
 
 ## Status
-Database structure is substantially implemented. The RLS-enabled state query returned all 18 requested public tables with `relrowsecurity = true` and `relforcerowsecurity = false`. Policy definitions, bucket settings and trigger/function definitions were reviewed. The duplicate audit passed. One expired assignment was closed after approval; its room synchronized to `available`, and a follow-up integrity aggregate returned zero assignment and room-status mismatches. No policies or schema were changed.
+Database structure is substantially implemented. The RLS-enabled state query returned all 18 requested public tables with `relrowsecurity = true` and `relforcerowsecurity = false`. Policy definitions, bucket settings and trigger/function definitions were reviewed. The duplicate audit passed. One expired assignment was closed after approval; its room synchronized to `available`, and a follow-up integrity aggregate returned zero assignment and room-status mismatches. After the owner's explicit request, `private_inventory_evidence_bucket` and `tenancy_scope_room_expiry_fix` were applied to the connected Supabase project on 2026-12-29. Post-migration checks confirmed the new private bucket and owner policies, service-role-only expiry RPC execution, expected tenancy triggers, and zero room-status mismatches. No staging project was available; authenticated application behavior remains untested.
 
 ## Completed - RLS enabled state
 
@@ -28,11 +28,11 @@ The user returned the public policy catalogue on 2026-12-29. Policy predicates a
 
 ## Completed - storage bucket settings
 
-The user returned eight buckets: `contracts` and `receipts` are private; `documents`, `inspections`, `issues`, `maintenance`, `property_photos` and `property-photos` are public. Limits and MIME-type restrictions are unset. Treat public buckets as accessible to anyone with an object URL; actual object contents and intended visibility have not been verified. See `PHASE_1_DATABASE_AUDIT.md`.
+The original catalogue returned eight buckets: `contracts` and `receipts` were private; `documents`, `inspections`, `issues`, `maintenance`, `property_photos` and `property-photos` were public. The new `property-evidence` bucket is now private with image MIME and 10 MiB limits. The six pre-existing public buckets remain public; existing object contents and intended visibility have not been verified. See `PHASE_1_DATABASE_AUDIT.md`.
 
 ## Completed - storage object policy catalogue
 
-The user returned 13 permissive policies. Authenticated read policies are bucket-wide rather than owner/property/tenancy-scoped, including for the private `contracts` and `receipts` buckets. Authenticated insert policies are also bucket-wide. A public SELECT policy covers `property-photos`, `inspections` and `issues`. See the audit for details. These are policy-definition findings; no cross-account request was executed.
+The original catalogue returned 13 permissive policies. Authenticated read policies are bucket-wide rather than owner/property/tenancy-scoped, including for the private `contracts` and `receipts` buckets. Authenticated insert policies are also bucket-wide. A public SELECT policy covers `property-photos`, `inspections` and `issues`. Two owner-folder policies were added for the new `property-evidence` bucket only. Existing policies remain; no cross-account request was executed. See the audit for details.
 
 ## Completed - aggregate storage object count
 
@@ -55,8 +55,8 @@ The read-only query through the project-scoped Supabase MCP returned zero for ac
 The count-only duplicate audit returned zero in all nine categories: properties, buildings, rooms, occupants, pending invitations, active room assignments, active tenancies, payments and notifications. The integrity audit returned zero for orphan, scope and building/property checks, but initially found one open assignment whose tenancy end date had passed and one occupied room without a current assignment. Row-level follow-up confirmed these were the same issue. After approval, the assignment was closed, its room became available, and a repeat aggregate returned zero for both checks.
 
 ## Remaining data-integrity work
-1. Add a reliable time-based expiry mechanism. Existing database/app logic reacts when a tenancy row is inserted or updated, but date passage alone does not fire it.
-2. Correct and validate the stale `whole_property` predicates in the live conflict/status functions after reviewing the additive migration.
+1. Configure and verify the daily Vercel Cron request with `CRON_SECRET`; the service-only expiry RPC now exists, but no scheduled execution has been verified.
+2. Exercise tenancy conflict and room-status behavior with authenticated test accounts. The stale scope predicates were replaced, but only catalog and aggregate checks have been run.
 
 ## Migration application verification still needed
 - Room sync original migration: trigger mappings and direct function bodies catalogued; helper body and runtime behavior NOT VERIFIED.
@@ -64,19 +64,20 @@ The count-only duplicate audit returned zero in all nine categories: properties,
 - Notification migration: live columns and policy definitions catalogued; runtime behavior NOT TESTED.
 - Messaging migration: live columns and policy catalog reviewed; update policy is broader than read-state changes.
 - Document-sharing migration: live columns and policy catalog reviewed; share checks are missing, and the documents bucket is public.
-- Scope migration: live, but its conflict validator uses a legacy scope value.
+- Scope/expiry fix migration: applied as `tenancy_scope_room_expiry_fix`; trigger definitions and zero room-status mismatches were verified. No staging or authenticated behavior test was available.
+- Private inventory storage migration: applied as `private_inventory_evidence_bucket`; private bucket settings and owner-folder policies were verified. No authenticated upload test was available.
 - Invitation delivery migration: PASS live.
 
 ## Launch blockers at Phase 1
 - RLS is enabled, but public policy definitions include broad predicates that need correction and authenticated verification.
 - Six buckets are public; 12 objects were counted in public `property-photos`, but their contents and intended visibility are not verified.
 - Storage object policies are catalog-verified and allow broad bucket-level reads/uploads; access rules need correction.
-- The live conflict validator does not cover `standalone`; aggregate data check found no current overlap, but future enforcement is not correct.
+- Broad existing storage policies and six public buckets remain unresolved; the new private bucket does not change those.
 - The expired assignment found during the integrity audit was closed after approval; the room synchronized to `available`, and a repeat aggregate returned zero assignment/status mismatches. Other trigger paths remain untested.
-- Date passage alone still does not close expired assignments; a reliable scheduled expiry mechanism is needed.
+- Date passage alone still does not close expired assignments until the Vercel Cron job is configured and verified.
 - No authenticated cross-account test has occurred.
 
-## Claude remaining work
-- Add or adjust migrations only after SQL catalog results identify a gap.
-- Do not apply any migration automatically.
+## Remaining work
+- Add or adjust further migrations only after reviewing the live schema and confirming intended access rules.
+- Do not apply additional production migrations without explicit approval.
 - Do not delete or merge duplicate records without a result-based approval.

@@ -5,7 +5,7 @@ Date: 2026-12-29
 ## Critical
 
 - Run authenticated tenant and landlord tests against separate accounts, including two tenancies in one property and joint occupants.
-- Review and stage-test `supabase_private_inventory_storage_migration.sql`; the inventory uploader now targets this private bucket and will not work until the bucket and owner policies exist.
+- Verify authenticated uploads and owner isolation against the applied `property-evidence` bucket migration; the bucket and owner policies exist, but no authenticated upload test has run.
 - Verify Supabase document, receipt, inspection, maintenance, and property-photo bucket privacy; existing public URLs and broad policies remain unresolved.
 - Exercise the new landlord Tenancies and Tenants panels, tenant tenancy selector, and Rent & Payments navigation. These UI/API changes are implemented locally but have not had authenticated workflow testing.
 
@@ -30,4 +30,4 @@ Date: 2026-12-29
 
 ## Not done
 
-No migrations were applied and no production settings were changed in this work. The inventory workflow now records AI output as a reviewable draft, supports landlord edits and version snapshots, and uploads new inventory photos to a locally defined private bucket. Its database migration and authenticated workflows remain unverified.
+The private inventory bucket and tenancy scope/expiry migrations were applied to the connected Supabase project after explicit approval. The inventory workflow records AI output as a reviewable draft, supports landlord edits and version snapshots, and uploads new inventory photos to the private bucket. Authenticated workflows and existing public storage policies remain unverified.
