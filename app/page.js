@@ -60,7 +60,7 @@ async function api(path, opts = {}) {
   return json;
 }
 
-// Upload a file directly to a public Supabase storage bucket
+// Upload to the user's folder in a private Supabase bucket.
 async function uploadToBucket(bucket, file) {
   const { data: { session } } = await supabase.auth.getSession();
   if (!session) throw new Error('Not authenticated');
@@ -70,8 +70,7 @@ async function uploadToBucket(bucket, file) {
     upsert: false,
   });
   if (error) throw error;
-  const { data } = supabase.storage.from(bucket).getPublicUrl(filePath);
-  return { path: filePath, url: data.publicUrl };
+  return { path: filePath };
 }
 
 async function uploadPrivateEvidence(file) {
@@ -641,17 +640,23 @@ function PropertyPhotosDialog({ property, detail, onSaved }) {
   const [open, setOpen] = useState(false);
   const [files, setFiles] = useState([]);
   const [previews, setPreviews] = useState([]);
-  const [currentUrls, setCurrentUrls] = useState(detail?.property?.photo_urls || property.photo_urls || []);
+  const [currentPhotos, setCurrentPhotos] = useState(() => {
+    const urls = detail?.property?.photo_urls || property.photo_urls || [];
+    const paths = detail?.property?.photo_paths || property.photo_paths || [];
+    return urls.map((url, index) => ({ url, path: paths[index] })).filter((photo) => photo.path);
+  });
   const [loading, setLoading] = useState(false);
   const minPhotos = 5;
   const maxPhotos = 10;
-  const currentCount = currentUrls.length;
+  const currentCount = currentPhotos.length;
   const totalCount = currentCount + files.length;
   const atMaxPhotos = currentCount >= maxPhotos;
 
   useEffect(() => {
-    setCurrentUrls(detail?.property?.photo_urls || property.photo_urls || []);
-  }, [detail?.property?.photo_urls, property.photo_urls]);
+    const urls = detail?.property?.photo_urls || property.photo_urls || [];
+    const paths = detail?.property?.photo_paths || property.photo_paths || [];
+    setCurrentPhotos(urls.map((url, index) => ({ url, path: paths[index] })).filter((photo) => photo.path));
+  }, [detail?.property?.photo_urls, detail?.property?.photo_paths, property.photo_urls, property.photo_paths]);
 
   function onFilesChange(e) {
     const arr = Array.from(e.target.files || []);
@@ -663,12 +668,12 @@ function PropertyPhotosDialog({ property, detail, onSaved }) {
     setPreviews(allowed.map((file) => URL.createObjectURL(file)));
   }
 
-  function removeUrl(index) {
-    setCurrentUrls((urls) => urls.filter((_, i) => i !== index));
+  function removePhoto(index) {
+    setCurrentPhotos((photos) => photos.filter((_, i) => i !== index));
   }
 
   async function submit() {
-    if (files.length === 0 && currentUrls.length === 0) {
+    if (files.length === 0 && currentPhotos.length === 0) {
       toast.error(`Add at least ${minPhotos} photos to save`);
       return;
     }
@@ -682,15 +687,15 @@ function PropertyPhotosDialog({ property, detail, onSaved }) {
     }
     setLoading(true);
     try {
-      const uploadedUrls = [];
+      const uploadedPaths = [];
       for (const file of files) {
         const uploaded = await uploadToBucket('property-photos', file);
-        uploadedUrls.push(uploaded.url);
+        uploadedPaths.push(uploaded.path);
       }
-      const updatedUrls = [...currentUrls, ...uploadedUrls];
+      const updatedPaths = [...currentPhotos.map((photo) => photo.path), ...uploadedPaths];
       await api(`properties/${property.id}`, {
         method: 'PATCH',
-        body: JSON.stringify({ photo_urls: updatedUrls }),
+        body: JSON.stringify({ photo_urls: updatedPaths }),
       });
       toast.success('Property photos updated');
       setOpen(false);
@@ -714,12 +719,12 @@ function PropertyPhotosDialog({ property, detail, onSaved }) {
         <div className="space-y-4">
           <div>
             <Label>Current photos</Label>
-            {currentUrls.length > 0 ? (
+            {currentPhotos.length > 0 ? (
               <div className="grid grid-cols-2 gap-2">
-                {currentUrls.map((url, index) => (
+                {currentPhotos.map((photo, index) => (
                   <div key={index} className="relative overflow-hidden rounded-lg border">
-                    <img src={url} alt={`Photo ${index + 1}`} className="h-28 w-full object-cover" />
-                    <button type="button" onClick={() => removeUrl(index)} className="absolute top-2 right-2 rounded-full bg-black/70 p-1 text-white">
+                    <img src={photo.url} alt={`Photo ${index + 1}`} className="h-28 w-full object-cover" />
+                    <button type="button" onClick={() => removePhoto(index)} className="absolute top-2 right-2 rounded-full bg-black/70 p-1 text-white">
                       <Trash2 className="h-3.5 w-3.5" />
                     </button>
                   </div>
@@ -764,6 +769,10 @@ function AIInventoryTool({ properties, loc }) {
   const [inventoryId, setInventoryId] = useState('');
   const [savedInventories, setSavedInventories] = useState([]);
   const [saving, setSaving] = useState(false);
+  const [tenancies, setTenancies] = useState([]);
+  const [shareTenancyId, setShareTenancyId] = useState('');
+  const [sharing, setSharing] = useState(false);
+  const [reviewDetails, setReviewDetails] = useState({ shares: [], comments: [] });
 
   useEffect(() => {
     let active = true;
@@ -776,6 +785,39 @@ function AIInventoryTool({ properties, loc }) {
       .catch((error) => { if (active) toast.error(error.message || 'Unable to load saved inventories'); });
     return () => { active = false; };
   }, [propertyId]);
+
+  useEffect(() => {
+    let active = true;
+    if (!propertyId) {
+      setTenancies([]);
+      return () => { active = false; };
+    }
+    api('tenancies')
+      .then((response) => {
+        const property = properties.find((item) => item.id === propertyId);
+        const matches = (response.tenancies || []).filter((tenancy) => (
+          tenancy.property_id === propertyId
+          || (property?.building_id && tenancy.building_id === property.building_id)
+        ));
+        if (active) setTenancies(matches);
+      })
+      .catch((error) => { if (active) toast.error(error.message || 'Unable to load tenancies for sharing'); });
+    return () => { active = false; };
+  }, [api, properties, propertyId]);
+
+  useEffect(() => {
+    let active = true;
+    if (!inventoryId) {
+      setReviewDetails({ shares: [], comments: [] });
+      return () => { active = false; };
+    }
+    api(`inventories/${inventoryId}`)
+      .then((response) => {
+        if (active) setReviewDetails({ shares: response.shares || [], comments: response.comments || [] });
+      })
+      .catch((error) => { if (active) toast.error(error.message || 'Unable to load inventory review'); });
+    return () => { active = false; };
+  }, [api, inventoryId]);
 
   useEffect(() => () => previews.forEach((preview) => URL.revokeObjectURL(preview)), [previews]);
 
@@ -810,13 +852,29 @@ function AIInventoryTool({ properties, loc }) {
     try {
       const { inventory } = await api(`inventories/${inventoryId}`, {
         method: 'PATCH',
-        body: JSON.stringify({ ai_inventory_json: result }),
+        body: JSON.stringify({ ai_inventory_json: result, base_version: result.version || 1 }),
       });
       setResult(inventory.ai_inventory_json);
       setSavedInventories((current) => current.map((saved) => saved.id === inventory.id ? inventory : saved));
       toast.success('Reviewed inventory saved');
     } catch (error) { toast.error(error.message || 'Unable to save reviewed inventory'); }
     finally { setSaving(false); }
+  }
+
+  async function shareInventory() {
+    if (!inventoryId || !shareTenancyId) return;
+    setSharing(true);
+    try {
+      await api(`inventories/${inventoryId}/share`, {
+        method: 'POST',
+        body: JSON.stringify({ tenancy_id: shareTenancyId }),
+      });
+      setShareTenancyId('');
+      const response = await api(`inventories/${inventoryId}`);
+      setReviewDetails({ shares: response.shares || [], comments: response.comments || [] });
+      toast.success('Inventory shared with the tenancy');
+    } catch (error) { toast.error(error.message || 'Unable to share inventory'); }
+    finally { setSharing(false); }
   }
 
   const lang = loc?.language || 'en';
@@ -879,9 +937,247 @@ function AIInventoryTool({ properties, loc }) {
               {saving ? <><Loader2 className="h-4 w-4 animate-spin mr-2"/>Saving...</> : 'Save reviewed inventory'}
             </Button>
           </div>
+          {inventoryId && (
+            <div className="rounded-lg border p-3 space-y-3">
+              <h4 className="font-semibold text-sm">Share and tenant feedback</h4>
+              <div className="flex flex-col gap-2 sm:flex-row">
+                <Select value={shareTenancyId} onValueChange={setShareTenancyId}>
+                  <SelectTrigger><SelectValue placeholder="Choose an active tenancy"/></SelectTrigger>
+                  <SelectContent>
+                    {tenancies
+                      .filter((tenancy) => tenancy.status === 'active' && !reviewDetails.shares.some((share) => share.tenancy_id === tenancy.id))
+                      .map((tenancy) => <SelectItem key={tenancy.id} value={tenancy.id}>{tenancy.property_label || tenancy.building_label || 'Tenancy'} · {(tenancy.occupants || []).map((occupant) => occupant.email).filter(Boolean).join(', ') || 'Tenant'}</SelectItem>)}
+                  </SelectContent>
+                </Select>
+                <Button type="button" onClick={shareInventory} disabled={sharing || !shareTenancyId || result.review_status !== 'reviewed'}>
+                  {sharing ? 'Sharing...' : 'Share reviewed inventory'}
+                </Button>
+              </div>
+              {reviewDetails.shares.map((share) => (
+                <div key={share.id} className="rounded border p-2 text-sm">
+                  <div>Shared {new Date(share.shared_at).toLocaleString()}</div>
+                  <div>Receipt acknowledged: {share.receipt_acknowledged_at ? new Date(share.receipt_acknowledged_at).toLocaleString() : 'No'}</div>
+                  <div>Tenant position: {share.tenant_position || 'not recorded'}{share.tenant_position_at ? ` · ${new Date(share.tenant_position_at).toLocaleString()}` : ''}</div>
+                </div>
+              ))}
+              {reviewDetails.comments.length === 0 ? <p className="text-sm text-slate-500">No tenant comments yet.</p> : (
+                <div className="space-y-2">
+                  {reviewDetails.comments.map((comment) => (
+                    <div key={comment.id} className="rounded border p-2 text-sm">
+                      <div className="flex flex-wrap justify-between gap-2"><Badge variant="outline">{comment.comment_type.replace('_', ' ')}</Badge><time className="text-xs text-slate-500">{new Date(comment.created_at).toLocaleString()}</time></div>
+                      <p className="mt-1 text-xs text-slate-600">{JSON.stringify(comment.finding_snapshot)}</p>
+                      <p className="mt-1">{comment.body}</p>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
           <div className="flex justify-end -mb-2"><PrintInventoryButton data={result} propertyAddress={selectedProperty?.address_line1}/></div>
           <InventoryResult data={result} editable onChange={setResult}/>
         </>}
+      </CardContent>
+    </Card>
+  );
+}
+
+function TenantInventoriesTab({ api }) {
+  const [inventories, setInventories] = useState([]);
+  const [selectedShareId, setSelectedShareId] = useState('');
+  const [loading, setLoading] = useState(true);
+  const [savingComment, setSavingComment] = useState(false);
+  const [savingAcknowledgement, setSavingAcknowledgement] = useState(false);
+  const [comment, setComment] = useState({ finding_ref: '', comment_type: 'comment', body: '' });
+  const [position, setPosition] = useState('not_recorded');
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    try {
+      const response = await api('tenant/inventories');
+      const rows = response.inventories || [];
+      setInventories(rows);
+      setSelectedShareId((current) => rows.some((row) => row.share.id === current) ? current : rows[0]?.share.id || '');
+    } catch (error) {
+      toast.error(error.message || 'Unable to load shared inventories');
+    } finally {
+      setLoading(false);
+    }
+  }, [api]);
+
+  useEffect(() => { load(); }, [load]);
+
+  const selected = inventories.find((inventory) => inventory.share.id === selectedShareId);
+  const data = selected?.ai_inventory_json || {};
+  const inventoryVersion = data.version || 1;
+  useEffect(() => {
+    setPosition(selected?.share.tenant_position_version === inventoryVersion
+      ? selected.share.tenant_position
+      : 'not_recorded');
+  }, [selectedShareId, selected?.share.tenant_position, selected?.share.tenant_position_version, inventoryVersion]);
+  const positionSavedForVersion = selected?.share.tenant_position_version === inventoryVersion;
+  const acknowledgedForVersion = selected?.share.receipt_acknowledged_version === inventoryVersion;
+  const findings = [
+    { value: 'summary', label: 'Overall summary' },
+    ...(data.rooms || []).flatMap((room, roomIndex) => [
+      { value: `room:${roomIndex}`, label: `${room.name || `Room ${roomIndex + 1}`} · room notes` },
+      ...(room.items || []).map((item, itemIndex) => ({
+        value: `room:${roomIndex}:item:${itemIndex}`,
+        label: `${room.name || `Room ${roomIndex + 1}`} · ${item.item || `Item ${itemIndex + 1}`}`,
+      })),
+    ]),
+  ];
+
+  async function submitComment(event) {
+    event.preventDefault();
+    if (!selected || !comment.finding_ref || !comment.body.trim()) return;
+    setSavingComment(true);
+    try {
+      await api(`inventory-shares/${selected.share.id}/comments`, {
+        method: 'POST',
+        body: JSON.stringify({ ...comment, inventory_version: data.version || 1 }),
+      });
+      setComment({ finding_ref: '', comment_type: 'comment', body: '' });
+      await load();
+      toast.success('Feedback added to the inventory audit trail');
+    } catch (error) { toast.error(error.message || 'Unable to submit feedback'); }
+    finally { setSavingComment(false); }
+  }
+
+  async function acknowledge() {
+    if (!selected) return;
+    setSavingAcknowledgement(true);
+    try {
+      await api(`inventory-shares/${selected.share.id}/acknowledgement`, {
+        method: 'POST',
+        body: JSON.stringify({ acknowledged: true }),
+      });
+      await load();
+      toast.success('Receipt acknowledgement recorded');
+    } catch (error) { toast.error(error.message || 'Unable to record acknowledgement'); }
+    finally { setSavingAcknowledgement(false); }
+  }
+
+  async function savePosition() {
+    if (!selected) return;
+    setSavingAcknowledgement(true);
+    try {
+      await api(`inventory-shares/${selected.share.id}/acknowledgement`, {
+        method: 'POST',
+        body: JSON.stringify({ position }),
+      });
+      await load();
+      toast.success('Agreement position recorded separately from receipt acknowledgement');
+    } catch (error) { toast.error(error.message || 'Unable to record agreement position'); }
+    finally { setSavingAcknowledgement(false); }
+  }
+
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle>Shared inventories</CardTitle>
+        <CardDescription>Review the landlord-shared inventory, original photographs, and your recorded feedback.</CardDescription>
+      </CardHeader>
+      <CardContent className="space-y-4">
+        {loading ? <div className="flex justify-center py-8"><Loader2 className="h-5 w-5 animate-spin"/></div>
+          : inventories.length === 0 ? <p className="py-6 text-center text-sm text-slate-500">No inventories have been shared with your tenancy.</p>
+            : (
+              <>
+                <Select value={selectedShareId} onValueChange={setSelectedShareId}>
+                  <SelectTrigger><SelectValue placeholder="Choose a shared inventory"/></SelectTrigger>
+                  <SelectContent>
+                    {inventories.map((inventory) => (
+                      <SelectItem key={inventory.share.id} value={inventory.share.id}>
+                        {new Date(inventory.created_at).toLocaleDateString()} · {inventory.ai_inventory_json?.review_status || 'inventory'}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+                {selected && (
+                  <>
+                    <p className="rounded border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900">
+                      AI observations are not verified facts. Acknowledging receipt only records that you received this inventory; it does not mean you agree with it.
+                    </p>
+                    {selected.photos?.length > 0 ? (
+                      <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                        {selected.photos.map((photo, index) => <img key={index} src={photo} alt={`Original inventory photo ${index + 1}`} className="h-28 w-full rounded border object-cover"/>)}
+                      </div>
+                    ) : <p className="text-sm text-slate-500">No accessible original photos are attached to this inventory.</p>}
+                    <InventoryResult data={data}/>
+                    <div className="rounded-lg border p-4 space-y-3">
+                      <h3 className="font-semibold">Receipt and position</h3>
+                      <p className="text-sm">
+                        Receipt acknowledged for this version: {acknowledgedForVersion
+                          ? new Date(selected.share.receipt_acknowledged_at).toLocaleString()
+                          : 'Not yet'}
+                      </p>
+                      <Button type="button" onClick={acknowledge} disabled={savingAcknowledgement || acknowledgedForVersion}>
+                        {savingAcknowledgement ? 'Recording...' : acknowledgedForVersion ? 'Receipt acknowledged' : 'Acknowledge receipt'}
+                      </Button>
+                      <Label htmlFor="inventory-position">Your position (separate from receipt acknowledgement)</Label>
+                      <Select value={position} onValueChange={setPosition}>
+                        <SelectTrigger id="inventory-position"><SelectValue/></SelectTrigger>
+                        <SelectContent>
+                          <SelectItem value="not_recorded">No agreement position recorded</SelectItem>
+                          <SelectItem value="agrees">I agree with the inventory</SelectItem>
+                          <SelectItem value="disagrees">I disagree with the inventory</SelectItem>
+                        </SelectContent>
+                      </Select>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        onClick={savePosition}
+                        disabled={savingAcknowledgement
+                          || (positionSavedForVersion && position === selected.share.tenant_position)
+                          || (!positionSavedForVersion && position === 'not_recorded')}
+                      >
+                        {savingAcknowledgement ? 'Recording...' : positionSavedForVersion ? 'Save changed position' : 'Save agreement position'}
+                      </Button>
+                    </div>
+                    <form onSubmit={submitComment} className="rounded-lg border p-4 space-y-3">
+                      <h3 className="font-semibold">Comment on a finding</h3>
+                      <div className="space-y-1">
+                        <Label>Finding</Label>
+                        <Select value={comment.finding_ref} onValueChange={(finding_ref) => setComment((current) => ({ ...current, finding_ref }))}>
+                          <SelectTrigger><SelectValue placeholder="Select a summary, room, or item"/></SelectTrigger>
+                          <SelectContent>{findings.map((finding) => <SelectItem key={finding.value} value={finding.value}>{finding.label}</SelectItem>)}</SelectContent>
+                        </Select>
+                      </div>
+                      <div className="space-y-1">
+                        <Label>Feedback type</Label>
+                        <Select value={comment.comment_type} onValueChange={(comment_type) => setComment((current) => ({ ...current, comment_type }))}>
+                          <SelectTrigger><SelectValue/></SelectTrigger>
+                          <SelectContent>
+                            <SelectItem value="comment">Comment</SelectItem>
+                            <SelectItem value="existing_defect">Report a pre-existing defect</SelectItem>
+                            <SelectItem value="inaccuracy">Report an inaccurate description</SelectItem>
+                          </SelectContent>
+                        </Select>
+                      </div>
+                      <Textarea value={comment.body} onChange={(event) => setComment((current) => ({ ...current, body: event.target.value }))} maxLength={5000} placeholder="Describe your comment or correction"/>
+                      <Button type="submit" disabled={savingComment || !comment.finding_ref || !comment.body.trim()}>
+                        {savingComment ? 'Submitting...' : 'Add comment'}
+                      </Button>
+                    </form>
+                    <div className="space-y-2">
+                      <h3 className="font-semibold">Feedback history</h3>
+                      {(selected.comments || []).length === 0 ? <p className="text-sm text-slate-500">No comments yet.</p> : selected.comments.map((item) => (
+                        <div key={item.id} className="rounded border p-3 text-sm">
+                          <div className="flex flex-wrap justify-between gap-2"><Badge variant="outline">{item.comment_type.replace('_', ' ')}</Badge><time className="text-xs text-slate-500">{new Date(item.created_at).toLocaleString()}</time></div>
+                          <p className="mt-1 text-xs text-slate-600">Inventory v{item.inventory_version} · {JSON.stringify(item.finding_snapshot)}</p>
+                          <p className="mt-1">{item.body}</p>
+                        </div>
+                      ))}
+                    </div>
+                    <div className="space-y-2">
+                      <h3 className="font-semibold">Activity</h3>
+                      {(selected.audit_events || []).map((event) => (
+                        <div key={event.id} className="text-xs text-slate-500">{event.event_type.replaceAll('_', ' ')} · {new Date(event.created_at).toLocaleString()}</div>
+                      ))}
+                    </div>
+                  </>
+                )}
+              </>
+            )}
       </CardContent>
     </Card>
   );
@@ -1087,8 +1383,8 @@ function AIDamageDetector({ properties }) {
     setLoading(true); setResult(null);
     try {
       toast.info('Uploading photos...');
-      const beforeUrls = []; for (const f of beforeFiles) beforeUrls.push((await uploadToBucket('inspections', f)).url);
-      const afterUrls = []; for (const f of afterFiles) afterUrls.push((await uploadToBucket('inspections', f)).url);
+      const beforeUrls = []; for (const f of beforeFiles) beforeUrls.push((await uploadToBucket('inspections', f)).path);
+      const afterUrls = []; for (const f of afterFiles) afterUrls.push((await uploadToBucket('inspections', f)).path);
       toast.info('AI is comparing photos...');
       const { inspection } = await api('inspections/compare', { method: 'POST', body: JSON.stringify({ property_id: propertyId, before_urls: beforeUrls, after_urls: afterUrls }) });
       setResult(inspection.ai_report_json);
@@ -1718,7 +2014,7 @@ function IssuesTab({ properties, profile }) {
     setSaving(true);
     try {
       const urls = [];
-      for (const f of files) urls.push((await uploadToBucket('issues', f)).url);
+      for (const f of files) urls.push((await uploadToBucket('issues', f)).path);
       await api('issues', { method: 'POST', body: JSON.stringify({ ...form, photo_urls: urls }) });
       toast.success('Issue reported. AI draft ready!');
       setOpen(false); setForm({ property_id: '', title: '', description: '' }); setFiles([]);
@@ -2711,6 +3007,7 @@ function Dashboard({ user, profile, onSignOut, loc, updateLoc }) {
                 <TabsTrigger value="tenant-dashboard"><Home className="h-4 w-4 mr-2"/>My Dashboard</TabsTrigger>
                 <TabsTrigger value="properties"><Building2 className="h-4 w-4 mr-2"/>My Property</TabsTrigger>
                 <TabsTrigger value="tenant-tenancy"><FileText className="h-4 w-4 mr-2"/>My Tenancy</TabsTrigger>
+                <TabsTrigger value="tenant-inventory"><Camera className="h-4 w-4 mr-2"/>My Inventory</TabsTrigger>
                 <TabsTrigger value="documents"><FileText className="h-4 w-4 mr-2"/>My Documents</TabsTrigger>
                 <TabsTrigger value="chat"><MessageSquare className="h-4 w-4 mr-2"/>Messages</TabsTrigger>
                 <TabsTrigger value="maintenance"><Wrench className="h-4 w-4 mr-2"/>Maintenance</TabsTrigger>
@@ -2766,7 +3063,7 @@ function Dashboard({ user, profile, onSignOut, loc, updateLoc }) {
               </TabsContent>
             </>
           )}
-          <TabsContent value="inventory"><AIInventoryTool properties={properties} loc={loc}/></TabsContent>
+          {profile?.role === 'landlord' && <TabsContent value="inventory"><AIInventoryTool properties={properties} loc={loc}/></TabsContent>}
           <TabsContent value="contract"><AIContractTool properties={properties}/></TabsContent>
           <TabsContent value="damage"><AIDamageDetector properties={properties} loc={loc}/></TabsContent>
           <TabsContent value="rent"><AIRentEstimator properties={properties} loc={loc} api={api}/></TabsContent>
@@ -2779,6 +3076,7 @@ function Dashboard({ user, profile, onSignOut, loc, updateLoc }) {
           <TabsContent value="notifications"><NotificationsTab api={api}/></TabsContent>
           <TabsContent value="tenant-dashboard"><TenantPersonalDashboard api={api}/></TabsContent>
           <TabsContent value="tenant-tenancy"><TenantPersonalDashboard api={api}/></TabsContent>
+          {profile?.role === 'tenant' && <TabsContent value="tenant-inventory"><TenantInventoriesTab api={api}/></TabsContent>}
           <TabsContent value="inspections"><InspectionsTab api={api}/></TabsContent>
           <TabsContent value="rent-ledger">
             <div className="space-y-4">
@@ -2861,7 +3159,6 @@ function DocumentsTab({ api, profile, properties }) {
         method: 'POST',
         body: JSON.stringify({
           ...form,
-          file_url: uploaded.url,
           file_path: uploaded.path,
         }),
       });
@@ -3018,7 +3315,7 @@ function MaintenanceTab({ api, profile, properties }) {
       const photo_urls = [];
       for (const file of form.photos) {
         const uploaded = await uploadToBucket('maintenance', file);
-        photo_urls.push(uploaded.url);
+        photo_urls.push(uploaded.path);
       }
       await api('maintenance', {
         method: 'POST',

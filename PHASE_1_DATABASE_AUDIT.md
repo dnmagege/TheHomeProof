@@ -60,31 +60,19 @@ The returned catalog contained policies for documents, maintenance requests, mes
 
 **PARTIAL - other write policies need review.** `maintenance_update` permits broad updates to a creator's row; `tenancy_invitations` uses `created_by = auth.uid()` without asserting landlord ownership of the referenced tenancy; `receipts_insert` checks only `issuer_id = auth.uid()` and does not bind the receipt to an authorized payment/tenancy. The server API has additional checks, but direct table access does not pass through those handlers.
 
-These are policy-definition findings, not proof that a cross-account request was executed. Do not apply a policy migration until the storage review and exact desired access rules are confirmed.
+These are policy-definition findings, not proof that a cross-account request was executed. The storage and document policy changes are now drafted as additive migrations. Apply and test them only in an isolated Supabase project first; the connected project's environment designation is unknown.
 
-## Storage bucket settings (user-run query, 2026-12-29)
+## Storage bucket and policy status (latest read-only catalog)
 
-The user returned eight buckets. `contracts` and `receipts` are private. `documents`, `inspections`, `issues`, `maintenance`, `property_photos` and `property-photos` are public. File-size and MIME-type limits are unset for all eight.
+The connected project has nine buckets. `contracts`, `property-evidence` and `receipts` are private. `documents`, `inspections`, `issues`, `maintenance`, `property_photos` and `property-photos` are public. The latest aggregate query found 17 objects in `property-photos` and zero in each other bucket. Object names and contents were not retrieved.
 
-**FAIL - privacy risk for public buckets.** Public bucket objects can be retrieved by anyone who knows or obtains the object URL; storage object SELECT policies do not make reads private for a public bucket. The public `documents`, `inspections`, `issues` and `maintenance` buckets may contain sensitive tenant/property data. `property_photos` buckets may also disclose images intended to be private. The object-count result confirms 12 objects in the public `property-photos` bucket, but their names, contents and sensitivity were not reviewed. The app uses `getPublicUrl` for uploaded files, making URL-based access relevant.
+The application stores tenancy contracts, generated payment receipts, ID/income-proof documents, inspection photos, issue photos, maintenance photos, property photos and AI inventory evidence in these buckets. The underscore-named `property_photos` bucket has no application upload/read use found. Supabase public bucket URLs bypass object-level SELECT policy scope; the other bucket-only authenticated policies also permit cross-account reads. The latest policy catalog contained 16 policies: 14 broad read/upload policies plus the two owner-folder policies for `property-evidence`. No UPDATE or DELETE Storage policies appeared.
 
-`receipts` and `contracts` being private is a positive configuration signal, but their object policies and URL issuance still need verification. No bucket setting or object was changed.
+`supabase_storage_privacy_migration.sql` makes all nine buckets private, removes the broad/public policies, and scopes browser uploads to the uploader's folder in the five app-uploaded legacy buckets. Reads are issued as short-lived signed URLs only through server handlers after record-level authorization. `supabase_document_access_privacy_migration.sql` replaces broad document-table policies with uploader/landlord access or explicitly shared exact-tenancy/property-wide access; only landlords can change sharing, while uploaders may delete their own document rows. These migrations are prepared but have **not** been applied to the connected project. Cross-account Storage tests have not been run. The privacy migration does not delete or move any objects.
 
-## Storage object policy catalogue (user-run query, 2026-12-29)
+## Storage object counts (latest read-only query)
 
-The returned catalog contained 13 permissive policies. The read policies for `contracts`, `documents`, `inspections`, `maintenance`, `property_photos` and `receipts` check only the bucket ID. Therefore any authenticated user can read any object in those buckets; notably, the private `contracts` and `receipts` settings do not isolate their objects from other authenticated users. The `public_read_property_photos` policy additionally grants public SELECT for `property-photos`, `inspections` and `issues`.
-
-**FAIL - object read authorization is not scoped to the owning user, property or tenancy.** Combined with the six public bucket settings above, sensitive content in public buckets can be retrieved by anyone with an object URL; in private buckets such as `contracts` and `receipts`, any authenticated user can read objects if they know the object path. This is a policy-definition finding; object contents and cross-account behavior have not been tested.
-
-**FAIL - upload authorization is bucket-wide.** Authenticated INSERT policies check only `bucket_id`, with no user-folder, property, tenancy or ownership predicate. Any authenticated user can insert objects into buckets covered by those policies, subject to storage constraints. No UPDATE or DELETE policies appeared in the returned catalog.
-
-The returned policy set does not include `issues` in an authenticated read policy, but `issues` is configured as a public bucket and has the public SELECT policy. Both `property_photos` and `property-photos` buckets are public; the public SELECT policy names only the hyphenated bucket. The separate underscore/hyphen names and mismatched policy coverage should be reconciled.
-
-No storage policies or objects were changed.
-
-## Storage object counts (user-run query, 2026-12-29)
-
-The aggregate query returned 12 objects in `property-photos` and no rows for any other bucket. Because `property-photos` is public and the returned policy grants public SELECT for that bucket, those 12 objects are accessible to anyone who knows or obtains an object URL. Filenames, contents and sensitivity were not retrieved, so the content itself has not been reviewed.
+The aggregate query returned 17 objects in `property-photos` and zero in each of the other eight buckets. Filenames, contents and sensitivity were not retrieved, so the content itself has not been reviewed.
 
 Live record counts:
 

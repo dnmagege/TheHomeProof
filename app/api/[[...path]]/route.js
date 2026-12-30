@@ -53,7 +53,10 @@ async function sendEmailWithResend({ to, from, replyTo, subject, text, html }) {
 }
 
 function getAppBaseUrl() {
-  return process.env.NEXT_PUBLIC_BASE_URL || process.env.NEXT_PUBLIC_APP_URL || 'http://localhost:3000';
+  const vercelUrl = process.env.VERCEL_URL;
+  return process.env.NEXT_PUBLIC_BASE_URL
+    || process.env.NEXT_PUBLIC_APP_URL
+    || (vercelUrl ? `https://${vercelUrl}` : 'http://localhost:3000');
 }
 
 // Check if OpenAI API has funds and is accessible
@@ -262,6 +265,72 @@ async function getTenantPropertyIds(admin, userId) {
   if (tenancyIds.length === 0) return [];
   const { data: tenancies } = await admin.from('tenancies').select('property_id').in('id', tenancyIds);
   return [...new Set((tenancies || []).map((item) => item.property_id).filter(Boolean))];
+}
+
+function parseSupabaseStorageReference(defaultBucket, reference) {
+  if (typeof reference !== 'string' || !reference.trim()) {
+    throw new Error('Storage reference is empty or invalid');
+  }
+  const allowedBuckets = new Set([
+    'contracts', 'documents', 'inspections', 'issues', 'maintenance',
+    'property_photos', 'property-photos', 'property-evidence', 'receipts',
+  ]);
+  let bucket = defaultBucket;
+  let objectPath = reference;
+  if (/^https?:\/\//i.test(reference)) {
+    const url = new URL(reference);
+    const supabaseHost = new URL(process.env.NEXT_PUBLIC_SUPABASE_URL).host;
+    if (url.host !== supabaseHost) throw new Error('External photo URLs are not accepted as private evidence');
+    const marker = '/storage/v1/object/';
+    const markerIndex = url.pathname.indexOf(marker);
+    if (markerIndex < 0) throw new Error('Storage URL has an unsupported format');
+    const parts = url.pathname.slice(markerIndex + marker.length).split('/');
+    if (!['public', 'sign', 'authenticated'].includes(parts[0]) || !parts[1] || !parts[2]) {
+      throw new Error('Storage URL has an unsupported format');
+    }
+    bucket = decodeURIComponent(parts[1]);
+    objectPath = decodeURIComponent(parts.slice(2).join('/'));
+  }
+  if (!allowedBuckets.has(bucket) || !objectPath || objectPath.split('/').some((part) => part === '..')) {
+    throw new Error('Storage reference is invalid');
+  }
+  return { bucket, objectPath };
+}
+
+async function createAuthorizedStorageUrl(admin, defaultBucket, reference, expiresIn = 300) {
+  const { bucket, objectPath } = parseSupabaseStorageReference(defaultBucket, reference);
+  const { data, error } = await admin.storage.from(bucket).createSignedUrl(objectPath, expiresIn);
+  if (error || !data?.signedUrl) {
+    throw new Error(`Unable to create secure file access: ${error?.message || 'missing signed URL'}`);
+  }
+  return data.signedUrl;
+}
+
+async function signStorageReferences(admin, defaultBucket, references, expiresIn = 900) {
+  if (references == null) return [];
+  if (!Array.isArray(references)) throw new Error('Storage references are invalid');
+  return Promise.all(references.map((reference) => createAuthorizedStorageUrl(admin, defaultBucket, reference, expiresIn)));
+}
+
+function validateOwnedStorageReferences(userId, expectedBucket, references) {
+  if (!Array.isArray(references)) throw new Error('File references must be an array');
+  return references.map((reference) => {
+    const parsed = parseSupabaseStorageReference(expectedBucket, reference);
+    if (parsed.bucket !== expectedBucket || parsed.objectPath.split('/')[0] !== userId) {
+      throw new Error('Files must be uploaded by your account to the correct private bucket');
+    }
+    return parsed.objectPath;
+  });
+}
+
+async function signPropertyPhotos(admin, property) {
+  const photoPaths = property.photo_urls == null ? [] : property.photo_urls;
+  if (!Array.isArray(photoPaths)) throw new Error('Property photo references are invalid');
+  return {
+    ...property,
+    photo_paths: photoPaths,
+    photo_urls: await signStorageReferences(admin, 'property-photos', photoPaths),
+  };
 }
 
 async function createPdfReceiptBuffer({ receipt, payment, landlord, tenant }) {
@@ -733,14 +802,19 @@ async function handle(request, { params }) {
         && timingSafeEqual(authorizationBuffer, expectedBuffer);
       if (!isAuthorized) return json({ error: 'Unauthorized' }, 401);
 
-      const { data: closedAssignments, error } = await getSupabaseAdmin()
-        .rpc('expire_overdue_room_assignments');
+      const dryRun = new URL(request.url).searchParams.get('dry_run') === 'true';
+      if (process.env.VERCEL_ENV !== 'production' && !dryRun) {
+        return json({ error: 'Preview and local expiry requests must use dry_run=true' }, 403);
+      }
+
+      const { data: expiryResult, error } = await getSupabaseAdmin()
+        .rpc('expire_overdue_room_assignments', { p_dry_run: dryRun });
       if (error) {
         console.error('Scheduled room assignment expiry failed', error);
         return json({ error: 'Could not expire overdue room assignments' }, 500);
       }
 
-      return json({ closed_assignments: Number(closedAssignments || 0) });
+      return json(expiryResult);
     }
 
     // Public invitation preview: disclose only email/status, never property information.
@@ -1119,13 +1193,24 @@ async function handle(request, { params }) {
       }
       const { data, error } = await q;
       if (error) return json({ error: error.message }, 500);
-      return json({ properties: data });
+      return json({ properties: await Promise.all((data || []).map((property) => signPropertyPhotos(admin, property))) });
     }
 
     if (path === 'properties' && method === 'POST') {
       if (profile?.role !== 'landlord') return json({ error: 'Only landlords can create properties' }, 403);
       await ensurePropertyCreationAllowed(admin, user.id);
       const body = await request.json();
+      let photoPaths = [];
+      try {
+        photoPaths = validateOwnedStorageReferences(user.id, 'property-photos', body.photo_urls ?? []);
+      } catch (error) {
+        return json({ error: error.message }, 400);
+      }
+      try {
+        await signStorageReferences(admin, 'property-photos', photoPaths);
+      } catch (error) {
+        return json({ error: error.message }, 500);
+      }
       const { data, error } = await admin
         .from('properties')
         .insert({
@@ -1144,7 +1229,7 @@ async function handle(request, { params }) {
           city: body.city || null,
           postcode: body.postcode || null,
           country: body.country || 'UK',
-          photo_urls: Array.isArray(body.photo_urls) ? body.photo_urls : [],
+          photo_urls: photoPaths,
         })
         .select()
         .single();
@@ -1444,13 +1529,63 @@ async function handle(request, { params }) {
         .select('*, tenancies!inner(property_id)')
         .eq('tenancies.property_id', id);
       if (profile?.role === 'tenant') {
-        inventories = (inventoriesLinked || []).filter((inventory) => !inventory.tenancy_id || tenancies.some((tenancy) => tenancy.id === inventory.tenancy_id));
-        inspections = (inspections || []).filter((inspection) => !inspection.tenancy_id || tenancies.some((tenancy) => tenancy.id === inspection.tenancy_id));
-        issues = (issues || []).filter((issue) => !issue.tenancy_id || tenancies.some((tenancy) => tenancy.id === issue.tenancy_id));
+        const tenancyIds = [...new Set((tenancies || []).map((tenancy) => tenancy.id))];
+        const { data: shares, error: sharesError } = tenancyIds.length
+          ? await admin.from('inventory_shares').select('inventory_id, tenancy_id').in('tenancy_id', tenancyIds)
+          : { data: [], error: null };
+        if (sharesError) return json({ error: sharesError.message }, 500);
+        const sharedPairs = new Set((shares || []).map((share) => `${share.inventory_id}:${share.tenancy_id}`));
+        inventories = (inventoriesLinked || []).filter((inventory) =>
+          (tenancies || []).some((tenancy) =>
+            sharedPairs.has(`${inventory.id}:${tenancy.id}`)
+            && (!inventory.tenancy_id || inventory.tenancy_id === tenancy.id)
+          )
+        );
+        const tenancyIdsForProperty = new Set(tenancies.map((tenancy) => tenancy.id));
+        inspections = (inspections || []).filter((inspection) =>
+          inspection.created_by === user.id || (inspection.tenancy_id && tenancyIdsForProperty.has(inspection.tenancy_id))
+        );
+        issues = (issues || []).filter((issue) =>
+          issue.created_by === user.id || (issue.tenancy_id && tenancyIdsForProperty.has(issue.tenancy_id))
+        );
         compliance = (compliance || []);
         contracts = (contracts || []).filter((contract) => tenancies.some((tenancy) => tenancy.id === contract.tenancy_id));
       }
-      return json({ property, tenancies: tenancies || [], inventories: inventories || [], inspections: inspections || [], issues: issues || [], compliance: compliance || [], contracts: contracts || [] });
+      const propertyWithPhotos = await signPropertyPhotos(admin, property);
+      const tenantTenancyIds = new Set((tenancies || []).map((tenancy) => tenancy.id));
+      const signedInventories = await Promise.all((inventories || []).map(async (inventory) => {
+        const photos = await signStorageReferences(admin, 'property-evidence', inventory.photos_json || []);
+        return { ...inventory, photos_json: photos, photos };
+      }));
+      const signedInspections = await Promise.all((inspections || []).map(async (inspection) => {
+        const canSeePhotos = profile?.role === 'landlord'
+          || (inspection.tenancy_id && tenantTenancyIds.has(inspection.tenancy_id))
+          || inspection.created_by === user.id;
+        return {
+          ...inspection,
+          before_photos_json: canSeePhotos ? await signStorageReferences(admin, 'inspections', inspection.before_photos_json || []) : [],
+          after_photos_json: canSeePhotos ? await signStorageReferences(admin, 'inspections', inspection.after_photos_json || []) : [],
+        };
+      }));
+      const signedIssues = await Promise.all((issues || []).map(async (issue) => ({
+        ...issue,
+        photos_json: await signStorageReferences(admin, 'issues', issue.photos_json || []),
+      })));
+      const signedContracts = await Promise.all((contracts || []).map(async (contract) => ({
+        ...contract,
+        file_url: contract.file_path || contract.file_url
+          ? await createAuthorizedStorageUrl(admin, 'contracts', contract.file_path || contract.file_url, 900)
+          : contract.file_url,
+      })));
+      return json({
+        property: propertyWithPhotos,
+        tenancies: tenancies || [],
+        inventories: signedInventories,
+        inspections: signedInspections,
+        issues: signedIssues,
+        compliance: compliance || [],
+        contracts: signedContracts,
+      });
     }
 
     if (propMatch && method === 'PATCH') {
@@ -1461,6 +1596,19 @@ async function handle(request, { params }) {
       if (!existing) return json({ error: 'Not found' }, 404);
       if (existing.landlord_id !== user.id) return json({ error: 'Not authorized' }, 403);
       const body = await request.json();
+      let photoPaths;
+      if (body.photo_urls !== undefined) {
+        try {
+          photoPaths = validateOwnedStorageReferences(user.id, 'property-photos', body.photo_urls);
+        } catch (error) {
+          return json({ error: error.message }, 400);
+        }
+        try {
+          await signStorageReferences(admin, 'property-photos', photoPaths);
+        } catch (error) {
+          return json({ error: error.message }, 500);
+        }
+      }
       const updates = {
         name: body.name !== undefined ? body.name : existing.name,
         address_line1: body.address_line1 || existing.address_line1,
@@ -1468,11 +1616,11 @@ async function handle(request, { params }) {
         city: body.city !== undefined ? body.city : existing.city,
         postcode: body.postcode !== undefined ? body.postcode : existing.postcode,
         country: body.country !== undefined ? body.country : existing.country,
-        photo_urls: body.photo_urls !== undefined ? body.photo_urls : existing.photo_urls,
+        photo_urls: photoPaths !== undefined ? photoPaths : existing.photo_urls,
       };
       const { data: updated, error: updateError } = await admin.from('properties').update(updates).eq('id', id).select().single();
       if (updateError) return json({ error: updateError.message }, 400);
-      return json({ property: updated });
+      return json({ property: await signPropertyPhotos(admin, updated) });
     }
 
     if (propMatch && method === 'DELETE') {
@@ -2330,10 +2478,12 @@ async function handle(request, { params }) {
             contentType: 'application/pdf',
             upsert: true,
           });
-          if (!uploadError) {
-            const { data: signed } = await admin.storage.from('receipts').createSignedUrl(filePath, 60 * 60 * 24 * 30);
-            await admin.from('receipts').update({ file_path: filePath, pdf_url: signed?.signedUrl || null }).eq('id', receipt.id);
-          }
+          if (uploadError) return json({ error: `Receipt PDF upload failed: ${uploadError.message}` }, 500);
+          const { error: receiptFileError } = await admin
+            .from('receipts')
+            .update({ file_path: filePath, pdf_url: null })
+            .eq('id', receipt.id);
+          if (receiptFileError) return json({ error: `Receipt file reference could not be saved: ${receiptFileError.message}` }, 500);
         }
       }
       return json({ payment: updated });
@@ -2419,13 +2569,30 @@ async function handle(request, { params }) {
       }
       const { data, error } = await query;
       if (error) return json({ error: error.message }, 500);
-      return json({ documents: data });
+      const documents = await Promise.all((data || []).map(async (document) => ({
+        ...document,
+        file_url: document.file_path || document.file_url
+          ? await createAuthorizedStorageUrl(admin, 'documents', document.file_path || document.file_url, 900)
+          : null,
+      })));
+      return json({ documents });
     }
 
     if (path === 'documents' && method === 'POST') {
       const body = await request.json();
       const { name, document_type, property_id, tenancy_id, file_url, file_path, description, shared_with_tenant = false } = body;
       if (!name) return json({ error: 'name required' }, 400);
+      let documentPath = null;
+      if (file_path || file_url) {
+        try {
+          [documentPath] = validateOwnedStorageReferences(user.id, 'documents', [file_path || file_url]);
+        } catch (error) {
+          return json({ error: error.message }, 400);
+        }
+      }
+      const signedDocumentUrl = documentPath
+        ? await createAuthorizedStorageUrl(admin, 'documents', documentPath, 900)
+        : null;
       if (property_id) {
         const allowed = profile?.role === 'landlord'
           ? (await getUserPropertyIds(admin, user.id)).includes(property_id)
@@ -2438,15 +2605,20 @@ async function handle(request, { params }) {
         document_type: document_type || null,
         property_id: property_id || null,
         tenancy_id: tenancy_id || null,
-        file_url: file_url || null,
-        file_path: file_path || null,
+        file_url: null,
+        file_path: documentPath,
         description: description || null,
         shared_with_tenant: profile?.role === 'landlord' ? !!shared_with_tenant : false,
         shared_at: profile?.role === 'landlord' && shared_with_tenant ? new Date().toISOString() : null,
         shared_by: profile?.role === 'landlord' && shared_with_tenant ? user.id : null,
       }).select().single();
       if (error) return json({ error: error.message }, 400);
-      return json({ document: data }, 201);
+      return json({
+        document: {
+          ...data,
+          file_url: signedDocumentUrl,
+        },
+      }, 201);
     }
 
     if (path === 'documents/extract' && method === 'POST') {
@@ -2471,7 +2643,11 @@ async function handle(request, { params }) {
       }
       const { data, error } = await query;
       if (error) return json({ error: error.message }, 500);
-      return json({ maintenance_requests: data });
+      const maintenanceRequests = await Promise.all((data || []).map(async (requestRecord) => ({
+        ...requestRecord,
+        photo_urls: await signStorageReferences(admin, 'maintenance', requestRecord.photo_urls || []),
+      })));
+      return json({ maintenance_requests: maintenanceRequests });
     }
 
     if (path === 'maintenance' && method === 'POST') {
@@ -2482,13 +2658,20 @@ async function handle(request, { params }) {
         ? (await getUserPropertyIds(admin, user.id)).includes(property_id)
         : (await getTenantPropertyIds(admin, user.id)).includes(property_id);
       if (!allowed) return json({ error: 'Not authorized for this property' }, 403);
+      let photoPaths;
+      try {
+        photoPaths = validateOwnedStorageReferences(user.id, 'maintenance', photo_urls ?? []);
+      } catch (error) {
+        return json({ error: error.message }, 400);
+      }
+      const signedPhotoUrls = await signStorageReferences(admin, 'maintenance', photoPaths);
       const { data, error } = await admin.from('maintenance_requests').insert({
         property_id,
         tenancy_id: tenancy_id || null,
         created_by: user.id,
         title,
         description: description || null,
-        photo_urls: photo_urls || [],
+        photo_urls: photoPaths,
       }).select().single();
       if (error) return json({ error: error.message }, 400);
       await createNotification(admin, {
@@ -2498,7 +2681,12 @@ async function handle(request, { params }) {
         eventKey: `maintenance_created:${data.id}`,
         data: { maintenance_id: data.id, property_id },
       });
-      return json({ maintenance_request: data }, 201);
+      return json({
+        maintenance_request: {
+          ...data,
+          photo_urls: signedPhotoUrls,
+        },
+      }, 201);
     }
 
     const maintenanceMatch = path.match(/^maintenance\/([^/]+)$/);
@@ -2560,6 +2748,378 @@ async function handle(request, { params }) {
       return json({ user_settings: data });
     }
 
+    if (path === 'tenant/inventories' && method === 'GET') {
+      if (profile?.role !== 'tenant') return json({ error: 'Tenant access required' }, 403);
+      const { data: occupants, error: occupantError } = await admin
+        .from('tenancy_occupants')
+        .select('tenancy_id')
+        .eq('user_id', user.id);
+      if (occupantError) return json({ error: occupantError.message }, 500);
+      const tenancyIds = [...new Set((occupants || []).map((occupant) => occupant.tenancy_id).filter(Boolean))];
+      if (!tenancyIds.length) return json({ inventories: [] });
+
+      const { data: shares, error: shareError } = await admin
+        .from('inventory_shares')
+        .select('id, inventory_id, tenancy_id, shared_at, receipt_acknowledged_at, receipt_acknowledged_version, tenant_position, tenant_position_at, tenant_position_version')
+        .in('tenancy_id', tenancyIds)
+        .order('shared_at', { ascending: false });
+      if (shareError) return json({ error: shareError.message }, 500);
+      if (!shares?.length) return json({ inventories: [] });
+
+      const inventoryIds = [...new Set(shares.map((share) => share.inventory_id))];
+      const { data: inventories, error: inventoryError } = await admin
+        .from('inventories')
+        .select('id, property_id, tenancy_id, photos_json, ai_inventory_json, created_at')
+        .in('id', inventoryIds);
+      if (inventoryError) return json({ error: inventoryError.message }, 500);
+
+      const { data: comments, error: commentsError } = await admin
+        .from('inventory_comments')
+        .select('id, inventory_id, tenancy_id, author_id, finding_ref, inventory_version, finding_snapshot, comment_type, body, created_at')
+        .in('inventory_id', inventoryIds)
+        .in('tenancy_id', tenancyIds)
+        .order('created_at', { ascending: true });
+      if (commentsError) return json({ error: commentsError.message }, 500);
+      const { data: auditEvents, error: auditError } = await admin
+        .from('inventory_audit_events')
+        .select('id, inventory_id, tenancy_id, actor_id, event_type, event_data, created_at')
+        .in('inventory_id', inventoryIds)
+        .in('tenancy_id', tenancyIds)
+        .order('created_at', { ascending: true });
+      if (auditError) return json({ error: auditError.message }, 500);
+      const inventoryById = new Map((inventories || []).map((inventory) => [inventory.id, inventory]));
+      const commentsByShareKey = new Map();
+      const eventsByShareKey = new Map();
+      for (const comment of comments || []) {
+        const key = `${comment.inventory_id}:${comment.tenancy_id}`;
+        commentsByShareKey.set(key, [...(commentsByShareKey.get(key) || []), comment]);
+      }
+      for (const event of auditEvents || []) {
+        const key = `${event.inventory_id}:${event.tenancy_id}`;
+        eventsByShareKey.set(key, [...(eventsByShareKey.get(key) || []), event]);
+      }
+
+      const sharedInventories = await Promise.all(shares.map(async (share) => {
+        const inventory = inventoryById.get(share.inventory_id);
+        if (!inventory) return null;
+        const signedPhotos = await Promise.all((inventory.photos_json || [])
+          .map((path) => createAuthorizedStorageUrl(admin, 'property-evidence', path, 900)));
+        return {
+          ...inventory,
+          photos: signedPhotos,
+          share,
+          comments: commentsByShareKey.get(`${inventory.id}:${share.tenancy_id}`) || [],
+          audit_events: eventsByShareKey.get(`${inventory.id}:${share.tenancy_id}`) || [],
+        };
+      }));
+      return json({ inventories: sharedInventories.filter(Boolean) });
+    }
+
+    const inventoryMatch = path.match(/^inventories\/([^/]+)$/);
+    if (inventoryMatch && method === 'GET') {
+      const inventoryId = inventoryMatch[1];
+      const { data: inventory, error: inventoryError } = await admin
+        .from('inventories')
+        .select('id, property_id, tenancy_id, created_by, photos_json, ai_inventory_json, created_at')
+        .eq('id', inventoryId)
+        .maybeSingle();
+      if (inventoryError) return json({ error: inventoryError.message }, 500);
+      if (!inventory) return json({ error: 'Inventory not found' }, 404);
+
+      let sharesQuery = admin
+        .from('inventory_shares')
+        .select('id, inventory_id, tenancy_id, shared_at, receipt_acknowledged_at, receipt_acknowledged_version, tenant_position, tenant_position_at, tenant_position_version')
+        .eq('inventory_id', inventory.id);
+      if (profile?.role !== 'landlord') {
+        if (profile?.role !== 'tenant') return json({ error: 'Not authorized' }, 403);
+        const { data: occupant } = await admin
+          .from('tenancy_occupants')
+          .select('tenancy_id')
+          .eq('user_id', user.id);
+        const tenancyIds = [...new Set((occupant || []).map((row) => row.tenancy_id).filter(Boolean))];
+        if (!tenancyIds.length) return json({ error: 'Not authorized' }, 403);
+        sharesQuery = sharesQuery.in('tenancy_id', tenancyIds);
+      }
+      const { data: shares, error: sharesError } = await sharesQuery;
+      if (sharesError) return json({ error: sharesError.message }, 500);
+
+      const { data: property, error: propertyError } = await admin
+        .from('properties')
+        .select('id, landlord_id, building_id')
+        .eq('id', inventory.property_id)
+        .maybeSingle();
+      if (propertyError) return json({ error: propertyError.message }, 500);
+      if (profile?.role === 'landlord' && property?.landlord_id !== user.id) return json({ error: 'Not authorized' }, 403);
+      if (profile?.role === 'tenant' && !shares?.length) return json({ error: 'Inventory has not been shared with this tenancy' }, 404);
+
+      let commentsQuery = admin
+        .from('inventory_comments')
+        .select('id, inventory_id, tenancy_id, author_id, finding_ref, inventory_version, finding_snapshot, comment_type, body, created_at')
+        .eq('inventory_id', inventory.id)
+        .order('created_at', { ascending: true });
+      let auditQuery = admin
+        .from('inventory_audit_events')
+        .select('id, tenancy_id, actor_id, event_type, event_data, created_at')
+        .eq('inventory_id', inventory.id)
+        .order('created_at', { ascending: true });
+      if (profile?.role === 'tenant') {
+        const tenancyIds = shares.map((share) => share.tenancy_id);
+        commentsQuery = commentsQuery.in('tenancy_id', tenancyIds);
+        auditQuery = auditQuery.in('tenancy_id', tenancyIds);
+      }
+      const [{ data: comments, error: commentsError }, { data: auditEvents, error: auditError }] = await Promise.all([
+        commentsQuery,
+        auditQuery,
+      ]);
+      if (commentsError) return json({ error: commentsError.message }, 500);
+      if (auditError) return json({ error: auditError.message }, 500);
+      const signedPhotos = await Promise.all((inventory.photos_json || [])
+        .map((photoPath) => createAuthorizedStorageUrl(admin, 'property-evidence', photoPath, 900)));
+      return json({
+        inventory: { ...inventory, photos: signedPhotos },
+        shares,
+        comments,
+        audit_events: auditEvents,
+      });
+    }
+
+    const inventoryShareActionMatch = path.match(/^inventory-shares\/([^/]+)\/(comments|acknowledgement)$/);
+    const inventoryShareMatch = path.match(/^inventories\/([^/]+)\/share$/);
+    if (inventoryShareMatch && method === 'POST') {
+      if (profile?.role !== 'landlord') return json({ error: 'Only landlords can share an inventory' }, 403);
+      const body = await request.json();
+      if (!body.tenancy_id) return json({ error: 'tenancy_id is required' }, 400);
+      const { data: inventory, error: inventoryError } = await admin
+        .from('inventories')
+        .select('id, property_id, tenancy_id, ai_inventory_json')
+        .eq('id', inventoryShareMatch[1])
+        .maybeSingle();
+      if (inventoryError) return json({ error: inventoryError.message }, 500);
+      if (!inventory) return json({ error: 'Inventory not found' }, 404);
+      if (inventory.ai_inventory_json?.review_status !== 'reviewed') {
+        return json({ error: 'Review and save the inventory before sharing it' }, 409);
+      }
+      const { data: property, error: propertyError } = await admin
+        .from('properties')
+        .select('id, landlord_id, building_id')
+        .eq('id', inventory.property_id)
+        .maybeSingle();
+      if (propertyError) return json({ error: propertyError.message }, 500);
+      if (!property || property.landlord_id !== user.id) return json({ error: 'Not authorized for this property' }, 403);
+      const { data: tenancy, error: tenancyError } = await admin
+        .from('tenancies')
+        .select('id, property_id, building_id, landlord_id, status')
+        .eq('id', body.tenancy_id)
+        .maybeSingle();
+      if (tenancyError) return json({ error: tenancyError.message }, 500);
+      const tenancyMatchesProperty = tenancy && tenancy.landlord_id === user.id && (
+        tenancy.property_id === property.id
+        || (property.building_id && tenancy.building_id === property.building_id)
+      ) && (!inventory.tenancy_id || inventory.tenancy_id === tenancy.id);
+      if (!tenancyMatchesProperty || tenancy.status !== 'active') {
+        return json({ error: 'Choose an active tenancy for this property or its building' }, 403);
+      }
+      const { data: occupants, error: occupantsError } = await admin
+        .from('tenancy_occupants')
+        .select('id')
+        .eq('tenancy_id', tenancy.id)
+        .not('user_id', 'is', null);
+      if (occupantsError) return json({ error: occupantsError.message }, 500);
+      if (!occupants?.length) return json({ error: 'This tenancy has no accepted tenant accounts' }, 409);
+
+      const { data: existingShare, error: existingShareError } = await admin
+        .from('inventory_shares')
+        .select('id')
+        .eq('inventory_id', inventory.id)
+        .eq('tenancy_id', tenancy.id)
+        .maybeSingle();
+      if (existingShareError) return json({ error: existingShareError.message }, 500);
+      if (existingShare) return json({ error: 'This inventory has already been shared with this tenancy' }, 409);
+
+      const now = new Date().toISOString();
+      const { data: share, error: shareError } = await admin.from('inventory_shares').insert({
+        inventory_id: inventory.id,
+        tenancy_id: tenancy.id,
+        shared_by: user.id,
+        shared_at: now,
+      }).select().single();
+      if (shareError) return json({ error: shareError.message }, 500);
+      const { error: auditError } = await admin.from('inventory_audit_events').insert({
+        inventory_id: inventory.id,
+        tenancy_id: tenancy.id,
+        actor_id: user.id,
+        event_type: 'shared',
+        event_data: { share_id: share.id },
+      });
+      if (auditError) return json({ error: auditError.message }, 500);
+      return json({ share }, 201);
+    }
+
+    if (inventoryShareActionMatch && method === 'POST' && inventoryShareActionMatch[2] === 'comments') {
+      if (profile?.role !== 'tenant') return json({ error: 'Only tenants can comment on shared inventories' }, 403);
+      const body = await request.json();
+      const commentBody = typeof body.body === 'string' ? body.body.trim() : '';
+      const commentType = body.comment_type;
+      if (!commentBody || commentBody.length > 5000) return json({ error: 'Comment must be 1-5000 characters' }, 400);
+      if (!['comment', 'existing_defect', 'inaccuracy'].includes(commentType)) return json({ error: 'Invalid comment type' }, 400);
+      const { data: shares, error: shareError } = await admin
+        .from('inventory_shares')
+        .select('inventory_id, tenancy_id')
+        .eq('id', inventoryShareActionMatch[1])
+        .maybeSingle();
+      if (shareError) return json({ error: shareError.message }, 500);
+      if (!shares) return json({ error: 'Inventory share not found' }, 404);
+      const { data: occupant, error: occupantError } = await admin
+        .from('tenancy_occupants')
+        .select('id')
+        .eq('user_id', user.id)
+        .eq('tenancy_id', shares.tenancy_id)
+        .maybeSingle();
+      if (occupantError) return json({ error: occupantError.message }, 500);
+      if (!occupant) return json({ error: 'Not authorized for this inventory share' }, 403);
+      const { data: inventory, error: inventoryError } = await admin
+        .from('inventories')
+        .select('ai_inventory_json')
+        .eq('id', shares.inventory_id)
+        .maybeSingle();
+      if (inventoryError) return json({ error: inventoryError.message }, 500);
+      const findings = inventory?.ai_inventory_json || {};
+      const inventoryVersion = findings.version || 1;
+      if (body.inventory_version !== inventoryVersion) {
+        return json({ error: 'Inventory changed since it was loaded. Reload before commenting.' }, 409);
+      }
+      let findingSnapshot;
+      if (body.finding_ref === 'summary') {
+        findingSnapshot = { summary: findings.summary || '' };
+      } else {
+        const match = typeof body.finding_ref === 'string'
+          ? body.finding_ref.match(/^room:(\d+)(?::item:(\d+))?$/)
+          : null;
+        if (!match) return json({ error: 'Select a valid inventory finding' }, 400);
+        const room = findings.rooms?.[Number(match[1])];
+        if (!room) return json({ error: 'Finding no longer exists' }, 409);
+        if (match[2] == null) {
+          findingSnapshot = { room: room.name, notes: room.overall_notes || '' };
+        } else {
+          const item = room.items?.[Number(match[2])];
+          if (!item) return json({ error: 'Finding no longer exists' }, 409);
+          findingSnapshot = { room: room.name, item: { ...item } };
+        }
+      }
+      const { data: comment, error: commentError } = await admin.from('inventory_comments').insert({
+        inventory_id: share.inventory_id,
+        tenancy_id: share.tenancy_id,
+        author_id: user.id,
+        finding_ref: body.finding_ref,
+        inventory_version: inventoryVersion,
+        finding_snapshot: findingSnapshot,
+        comment_type: commentType,
+        body: commentBody,
+      }).select().single();
+      if (commentError) return json({ error: commentError.message }, 500);
+      const { error: auditError } = await admin.from('inventory_audit_events').insert({
+        inventory_id: share.inventory_id,
+        tenancy_id: share.tenancy_id,
+        actor_id: user.id,
+        event_type: 'commented',
+        event_data: { comment_id: comment.id, comment_type: commentType, finding_ref: comment.finding_ref },
+      });
+      if (auditError) return json({ error: auditError.message }, 500);
+      return json({ comment }, 201);
+    }
+
+    if (inventoryShareActionMatch && method === 'POST' && inventoryShareActionMatch[2] === 'acknowledgement') {
+      if (profile?.role !== 'tenant') return json({ error: 'Only tenants can acknowledge a shared inventory' }, 403);
+      const body = await request.json();
+      if (body.acknowledged != null && body.acknowledged !== true) {
+        return json({ error: 'acknowledged may only be set to true' }, 400);
+      }
+      if (body.position != null && !['not_recorded', 'agrees', 'disagrees'].includes(body.position)) {
+        return json({ error: 'position must be not_recorded, agrees, or disagrees' }, 400);
+      }
+      if (body.acknowledged !== true && body.position == null) {
+        return json({ error: 'Provide acknowledged=true or an agreement position' }, 400);
+      }
+      const { data: shares, error: shareError } = await admin
+        .from('inventory_shares')
+        .select('id, inventory_id, tenancy_id, receipt_acknowledged_at, receipt_acknowledged_version, tenant_position, tenant_position_version')
+        .eq('id', inventoryShareActionMatch[1])
+        .maybeSingle();
+      if (shareError) return json({ error: shareError.message }, 500);
+      if (!shares) return json({ error: 'Inventory share not found' }, 404);
+      const { data: occupant, error: occupantError } = await admin
+        .from('tenancy_occupants')
+        .select('tenancy_id')
+        .eq('user_id', user.id)
+        .eq('tenancy_id', shares.tenancy_id)
+        .maybeSingle();
+      if (occupantError) return json({ error: occupantError.message }, 500);
+      if (!occupant) return json({ error: 'Not authorized for this inventory share' }, 403);
+      const share = shares;
+      const timestamp = new Date().toISOString();
+      const { data: inventory, error: inventoryError } = await admin
+        .from('inventories')
+        .select('ai_inventory_json')
+        .eq('id', share.inventory_id)
+        .maybeSingle();
+      if (inventoryError) return json({ error: inventoryError.message }, 500);
+      const inventoryVersion = inventory?.ai_inventory_json?.version || 1;
+      const previousPosition = share.tenant_position_version === inventoryVersion ? share.tenant_position : 'not_recorded';
+      const nextPosition = body.position == null ? previousPosition : body.position;
+      const newReceiptAcknowledgement = body.acknowledged === true
+        && share.receipt_acknowledged_version !== inventoryVersion;
+      const positionChanged = body.position != null && nextPosition !== previousPosition;
+      const update = newReceiptAcknowledgement
+        ? { receipt_acknowledged_at: timestamp, receipt_acknowledged_version: inventoryVersion }
+        : {};
+      if (positionChanged) {
+        update.tenant_position = nextPosition;
+        update.tenant_position_at = timestamp;
+        update.tenant_position_version = inventoryVersion;
+      }
+      if (Object.keys(update).length === 0) return json({ share });
+      const { data: updatedShare, error: updateError } = await admin
+        .from('inventory_shares')
+        .update(update)
+        .eq('id', share.id)
+        .select()
+        .single();
+      if (updateError) return json({ error: updateError.message }, 500);
+      const auditEvents = [];
+      if (newReceiptAcknowledgement) {
+        auditEvents.push({
+          inventory_id: share.inventory_id,
+          tenancy_id: share.tenancy_id,
+          actor_id: user.id,
+          event_type: 'receipt_acknowledged',
+          event_data: {
+            receipt_acknowledged_at: updatedShare.receipt_acknowledged_at,
+            receipt_acknowledged_version: updatedShare.receipt_acknowledged_version,
+            tenant_position: updatedShare.tenant_position,
+            tenant_position_version: updatedShare.tenant_position_version,
+          },
+        });
+      }
+      if (positionChanged) {
+        auditEvents.push({
+          inventory_id: share.inventory_id,
+          tenancy_id: share.tenancy_id,
+          actor_id: user.id,
+          event_type: previousPosition === 'not_recorded' ? 'position_recorded' : 'position_changed',
+          event_data: {
+            tenant_position: updatedShare.tenant_position,
+            tenant_position_at: updatedShare.tenant_position_at,
+            tenant_position_version: updatedShare.tenant_position_version,
+          },
+        });
+      }
+      if (auditEvents.length > 0) {
+        const { error: auditError } = await admin.from('inventory_audit_events').insert(auditEvents);
+        if (auditError) return json({ error: auditError.message }, 500);
+      }
+      return json({ share: updatedShare });
+    }
+
     // ===== AI: GENERATE INVENTORY =====
     if (path === 'inventories/generate' && method === 'POST') {
       const body = await request.json();
@@ -2602,7 +3162,6 @@ async function handle(request, { params }) {
       return json({ inventory: data });
     }
 
-    const inventoryMatch = path.match(/^inventories\/([^/]+)$/);
     if (inventoryMatch && method === 'PATCH') {
       if (profile?.role !== 'landlord') return json({ error: 'Only landlords can review inventory drafts' }, 403);
       const { data: existing, error: existingError } = await admin
@@ -2643,6 +3202,9 @@ async function handle(request, { params }) {
       }
 
       const previous = existing.ai_inventory_json || {};
+      if (body.base_version !== (previous.version || 1)) {
+        return json({ error: 'Inventory changed since it was loaded. Reload before saving.' }, 409);
+      }
       const version = (Number.isInteger(previous.version) ? previous.version : 1) + 1;
       const previousSnapshot = { summary: previous.summary || '', rooms: previous.rooms || [] };
       const reviewed = {
@@ -2661,6 +3223,13 @@ async function handle(request, { params }) {
         .select()
         .single();
       if (error) return json({ error: error.message }, 500);
+      const { error: auditError } = await admin.from('inventory_audit_events').insert({
+        inventory_id: existing.id,
+        actor_id: user.id,
+        event_type: 'reviewed',
+        event_data: { version, previous_version: previous.version || 1 },
+      });
+      if (auditError) return json({ error: auditError.message }, 500);
       return json({ inventory: data });
     }
 
@@ -2708,20 +3277,25 @@ async function handle(request, { params }) {
 
       const ai = await aiContractParse(rawText);
       await chargeAiRun(admin, user, profile);
-      const { data: signed } = await admin.storage.from('contracts').createSignedUrl(filePath, 60 * 60 * 24);
       const { data, error } = await admin
         .from('contracts')
         .insert({
           tenancy_id,
           raw_text: rawText.slice(0, 50000),
           file_path: filePath,
-          file_url: signed?.signedUrl || null,
+          file_url: null,
           ai_summary_json: ai,
         })
         .select()
         .single();
       if (error) return json({ error: error.message }, 400);
-      return json({ contract: data, ai });
+      return json({
+        contract: {
+          ...data,
+          file_url: await createAuthorizedStorageUrl(admin, 'contracts', filePath, 900),
+        },
+        ai,
+      });
     }
 
     // ===== AI: PARSE CONTRACT (raw text) =====
@@ -2796,11 +3370,16 @@ async function handle(request, { params }) {
         const tenancyIds = [...new Set((occupancy || []).map((item) => item.tenancy_id).filter(Boolean))];
         if (tenancyIds.length === 0) return json({ inspections: [] });
         query = query.in('property_id', propertyIds);
-        query = query.or(`tenancy_id.is.null,tenancy_id.in.(${tenancyIds.join(',')})`);
+        query = query.or(`created_by.eq.${user.id},tenancy_id.in.(${tenancyIds.join(',')})`);
       }
       const { data, error } = await query;
       if (error) return json({ error: error.message }, 500);
-      return json({ inspections: data || [] });
+      const inspections = await Promise.all((data || []).map(async (inspection) => ({
+        ...inspection,
+        before_photos_json: await signStorageReferences(admin, 'inspections', inspection.before_photos_json || []),
+        after_photos_json: await signStorageReferences(admin, 'inspections', inspection.after_photos_json || []),
+      })));
+      return json({ inspections });
     }
 
     if (path === 'inspections/schedule' && method === 'POST') {
@@ -2843,8 +3422,21 @@ async function handle(request, { params }) {
       }
       try { await ensurePropertyOrTenancyAccess(admin, user, profile, property_id, tenancy_id); }
       catch (error) { return json({ error: error.message }, 403); }
+      if (before_urls.length > 20 || after_urls.length > 20) {
+        return json({ error: 'Each inspection photo set must contain at most 20 files' }, 400);
+      }
+      let beforePaths;
+      let afterPaths;
+      try {
+        beforePaths = validateOwnedStorageReferences(user.id, 'inspections', before_urls);
+        afterPaths = validateOwnedStorageReferences(user.id, 'inspections', after_urls);
+      } catch (error) {
+        return json({ error: error.message }, 400);
+      }
+      const beforeSignedUrls = await signStorageReferences(admin, 'inspections', beforePaths);
+      const afterSignedUrls = await signStorageReferences(admin, 'inspections', afterPaths);
       await ensureAiRunAllowed(admin, user, profile);
-      const ai = await aiCompareInspection(before_urls, after_urls);
+      const ai = await aiCompareInspection(beforeSignedUrls, afterSignedUrls);
       await chargeAiRun(admin, user, profile);
       const { data, error } = await admin
         .from('inspections')
@@ -2852,14 +3444,20 @@ async function handle(request, { params }) {
           property_id,
           tenancy_id: tenancy_id || null,
           created_by: user.id,
-          before_photos_json: before_urls,
-          after_photos_json: after_urls,
+          before_photos_json: beforePaths,
+          after_photos_json: afterPaths,
           ai_report_json: ai,
         })
         .select()
         .single();
       if (error) return json({ error: error.message }, 400);
-      return json({ inspection: data });
+      return json({
+        inspection: {
+          ...data,
+          before_photos_json: beforeSignedUrls,
+          after_photos_json: afterSignedUrls,
+        },
+      });
     }
 
     // ===== ISSUES =====
@@ -2872,10 +3470,17 @@ async function handle(request, { params }) {
         : (await getTenantPropertyIds(admin, user.id)).includes(property_id);
       if (!allowed) return json({ error: 'Not authorized for this property' }, 403);
 
+      let photoPaths;
+      try {
+        photoPaths = validateOwnedStorageReferences(user.id, 'issues', photo_urls ?? []);
+      } catch (error) {
+        return json({ error: error.message }, 400);
+      }
+      const signedPhotoUrls = await signStorageReferences(admin, 'issues', photoPaths);
       await ensureAiRunAllowed(admin, user, profile);
       let aiDraft = null;
       try {
-        aiDraft = await aiDraftIssueMessage(title, description || '', photo_urls || []);
+        aiDraft = await aiDraftIssueMessage(title, description || '', signedPhotoUrls);
         await chargeAiRun(admin, user, profile);
       } catch (e) {
         console.error('AI draft failed', e);
@@ -2889,14 +3494,17 @@ async function handle(request, { params }) {
           created_by: user.id,
           title,
           description: description || null,
-          photos_json: photo_urls || [],
+          photos_json: photoPaths,
           status: 'open',
           ai_drafted_message: aiDraft ? JSON.stringify(aiDraft) : null,
         })
         .select()
         .single();
       if (error) return json({ error: error.message }, 400);
-      return json({ issue: data, ai_draft: aiDraft }, 201);
+      return json({
+        issue: { ...data, photos_json: signedPhotoUrls },
+        ai_draft: aiDraft,
+      }, 201);
     }
 
     // Update issue status: /issues/:id (PATCH)
@@ -3038,7 +3646,11 @@ async function handle(request, { params }) {
       }
       const { data, error } = await q;
       if (error) return json({ error: error.message }, 500);
-      return json({ issues: data });
+      const issues = await Promise.all((data || []).map(async (issue) => ({
+        ...issue,
+        photos_json: await signStorageReferences(admin, 'issues', issue.photos_json || []),
+      })));
+      return json({ issues });
     }
 
     // ===== AI: RENT PRICE ESTIMATOR =====

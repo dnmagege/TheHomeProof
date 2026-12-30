@@ -81,6 +81,13 @@ async function runTests() {
     { method: 'OPTIONS', path: '/api/auth/recover', expectedStatus: 200 },
     { method: 'POST', path: '/api/auth/recover', body: {}, expectedStatus: 400 },
     { method: 'GET', path: '/api/cron/expire-room-assignments', expectedStatus: [401, 503] },
+    { method: 'GET', path: '/api/cron/expire-room-assignments?dry_run=true', expectedStatus: [401, 503] },
+    { method: 'GET', path: '/api/tenant/inventories', expectedStatus: 401 },
+    { method: 'GET', path: '/api/documents', expectedStatus: 401 },
+    { method: 'GET', path: '/api/inspections', expectedStatus: 401 },
+    { method: 'GET', path: '/api/maintenance', expectedStatus: 401 },
+    { method: 'POST', path: '/api/inventory-shares/test-share/comments', body: {}, expectedStatus: 401 },
+    { method: 'POST', path: '/api/inventory-shares/test-share/acknowledgement', body: {}, expectedStatus: 401 },
     { method: 'GET', path: '/reset-password', expectedStatus: 200 },
   ];
 
