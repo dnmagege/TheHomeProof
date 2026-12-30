@@ -250,10 +250,34 @@ async function ensurePropertyOrTenancyAccess(admin, user, profile, propertyId, t
     if (!propertyIds.includes(propertyId)) throw new Error('Not authorized for this property');
   }
   if (tenancyId) {
-    const { data: tenancy } = await admin.from('tenancies').select('id, property_id, landlord_id').eq('id', tenancyId).maybeSingle();
-    if (!tenancy || tenancy.property_id !== propertyId) throw new Error('Tenancy and property do not match');
+    const { data: tenancy, error: tenancyError } = await admin.from('tenancies').select('id, property_id, building_id, scope, landlord_id, status, end_date').eq('id', tenancyId).maybeSingle();
+    if (tenancyError) throw new Error(tenancyError.message);
+    if (!tenancy || !(await tenancyCoversProperty(admin, tenancy, propertyId))) throw new Error('Tenancy and property do not match');
     if (profile?.role === 'landlord' && tenancy.landlord_id !== user.id) throw new Error('Not authorized for this tenancy');
+    if (profile?.role === 'tenant') {
+      if (!tenancyIsActive(tenancy)) throw new Error('Tenancy is no longer active');
+      const { data: occupant } = await admin
+        .from('tenancy_occupants')
+        .select('id')
+        .eq('tenancy_id', tenancyId)
+        .eq('user_id', user.id)
+        .maybeSingle();
+      if (!occupant) throw new Error('Not authorized for this tenancy');
+    }
   }
+}
+
+async function tenancyCoversProperty(admin, tenancy, propertyId) {
+  if (tenancy?.property_id === propertyId) return true;
+  if (tenancy?.scope !== 'building' || !tenancy.building_id) return false;
+  const { data: property, error } = await admin
+    .from('properties')
+    .select('id,building_id,landlord_id')
+    .eq('id', propertyId)
+    .maybeSingle();
+  if (error) throw new Error(error.message);
+  return property?.building_id === tenancy.building_id
+    && property.landlord_id === tenancy.landlord_id;
 }
 
 async function getTenantPropertyIds(admin, userId) {
@@ -263,8 +287,37 @@ async function getTenantPropertyIds(admin, userId) {
     .eq('user_id', userId);
   const tenancyIds = [...new Set((occupancy || []).map((item) => item.tenancy_id).filter(Boolean))];
   if (tenancyIds.length === 0) return [];
-  const { data: tenancies } = await admin.from('tenancies').select('property_id').in('id', tenancyIds);
-  return [...new Set((tenancies || []).map((item) => item.property_id).filter(Boolean))];
+  const { data: tenancies } = await admin
+    .from('tenancies')
+    .select('property_id,building_id,landlord_id,scope,status,end_date')
+    .in('id', tenancyIds);
+  const activeTenancies = (tenancies || []).filter(tenancyIsActive);
+  const directPropertyIds = [...new Set(activeTenancies.map((item) => item.property_id).filter(Boolean))];
+  const { data: directProperties } = directPropertyIds.length
+    ? await admin.from('properties').select('id').in('id', directPropertyIds).is('archived_at', null)
+    : { data: [] };
+  const propertyIds = (directProperties || []).map((property) => property.id);
+  const buildingLandlords = new Map(activeTenancies
+    .filter((item) => item.scope === 'building' && item.building_id)
+    .map((item) => [item.building_id, item.landlord_id]));
+  if (buildingLandlords.size > 0) {
+    const { data: buildingProperties } = await admin
+      .from('properties')
+      .select('id,building_id,landlord_id')
+      .in('building_id', [...buildingLandlords.keys()])
+      .is('archived_at', null);
+    propertyIds.push(...(buildingProperties || [])
+      .filter((property) => buildingLandlords.get(property.building_id) === property.landlord_id)
+      .map((property) => property.id));
+  }
+  return [...new Set(propertyIds)];
+}
+
+function tenancyIsActive(tenancy) {
+  if (!tenancy || tenancy.status !== 'active') return false;
+  const today = new Date().toISOString().slice(0, 10);
+  if (tenancy.end_date != null && (typeof tenancy.end_date !== 'string' || tenancy.end_date < today)) return false;
+  return true;
 }
 
 function parseSupabaseStorageReference(defaultBucket, reference) {
@@ -297,8 +350,17 @@ function parseSupabaseStorageReference(defaultBucket, reference) {
   return { bucket, objectPath };
 }
 
-async function createAuthorizedStorageUrl(admin, defaultBucket, reference, expiresIn = 300) {
+async function createAuthorizedStorageUrl(admin, defaultBucket, reference, expiresIn = 300, allowedOwnerIds = null) {
   const { bucket, objectPath } = parseSupabaseStorageReference(defaultBucket, reference);
+  if (bucket !== defaultBucket) {
+    throw new Error(`Storage reference must belong to the ${defaultBucket} bucket`);
+  }
+  if (allowedOwnerIds) {
+    const owners = Array.isArray(allowedOwnerIds) ? allowedOwnerIds : [allowedOwnerIds];
+    if (!owners.includes(objectPath.split('/')[0])) {
+      throw new Error('Storage reference is not owned by an authorized account');
+    }
+  }
   const { data, error } = await admin.storage.from(bucket).createSignedUrl(objectPath, expiresIn);
   if (error || !data?.signedUrl) {
     throw new Error(`Unable to create secure file access: ${error?.message || 'missing signed URL'}`);
@@ -306,10 +368,10 @@ async function createAuthorizedStorageUrl(admin, defaultBucket, reference, expir
   return data.signedUrl;
 }
 
-async function signStorageReferences(admin, defaultBucket, references, expiresIn = 900) {
+async function signStorageReferences(admin, defaultBucket, references, expiresIn = 900, allowedOwnerIds = null) {
   if (references == null) return [];
   if (!Array.isArray(references)) throw new Error('Storage references are invalid');
-  return Promise.all(references.map((reference) => createAuthorizedStorageUrl(admin, defaultBucket, reference, expiresIn)));
+  return Promise.all(references.map((reference) => createAuthorizedStorageUrl(admin, defaultBucket, reference, expiresIn, allowedOwnerIds)));
 }
 
 function validateOwnedStorageReferences(userId, expectedBucket, references) {
@@ -329,7 +391,7 @@ async function signPropertyPhotos(admin, property) {
   return {
     ...property,
     photo_paths: photoPaths,
-    photo_urls: await signStorageReferences(admin, 'property-photos', photoPaths),
+    photo_urls: await signStorageReferences(admin, 'property-photos', photoPaths, 900, property.landlord_id),
   };
 }
 
@@ -360,6 +422,30 @@ async function createPdfReceiptBuffer({ receipt, payment, landlord, tenant }) {
   doc.text('Thank you for using HomeProof. This receipt is a record of the approved payment.', { width: 500 });
   doc.end();
 
+  await new Promise((resolve) => doc.on('finish', resolve));
+  return Buffer.concat(chunks);
+}
+
+async function createAgreementPdfBuffer({ contract, tenancy, landlordName, tenantName }) {
+  const doc = new PDFDocument({ size: 'A4', margin: 50 });
+  const chunks = [];
+  doc.on('data', (chunk) => chunks.push(chunk));
+  doc.fontSize(20).text('Tenancy Agreement', { align: 'center' });
+  doc.moveDown();
+  doc.fontSize(11).text(`Agreement ID: ${contract.id}`);
+  doc.text(`Tenancy ID: ${contract.tenancy_id}`);
+  doc.text(`Version: ${contract.version || 1}`);
+  doc.text(`Status: ${contract.status}`);
+  doc.text(`Landlord: ${landlordName || 'Not provided'}`);
+  doc.text(`Tenant: ${tenantName || 'Not provided'}`);
+  doc.moveDown();
+  doc.fontSize(10).text(String(contract.draft_text || contract.raw_text || ''), { width: 495 });
+  doc.moveDown();
+  doc.text(`Tenant signed: ${contract.tenant_signed_at || 'Not signed'}`);
+  if (contract.tenant_signature_name) doc.text(`Typed tenant signature: ${contract.tenant_signature_name}`);
+  doc.text(`Landlord countersigned: ${contract.landlord_countersigned_at || 'Not countersigned'}`);
+  if (contract.landlord_signature_name) doc.text(`Typed landlord signature: ${contract.landlord_signature_name}`);
+  doc.end();
   await new Promise((resolve) => doc.on('finish', resolve));
   return Buffer.concat(chunks);
 }
@@ -824,12 +910,28 @@ async function handle(request, { params }) {
       if (!token) return json({ error: 'Invitation token required' }, 400);
       const { data: invitation } = await getSupabaseAdmin()
         .from('tenancy_invitations')
-        .select('email, status, expires_at')
+        .select('id, tenancy_id, occupant_id, email, status, expires_at, created_by')
         .eq('token_hash', hashInvitationToken(token))
         .maybeSingle();
       if (!invitation) return json({ error: 'Invitation is invalid' }, 404);
       if (invitation.status !== 'pending' || new Date(invitation.expires_at) <= new Date()) {
         return json({ valid: false, status: invitation.status === 'pending' ? 'expired' : invitation.status }, 410);
+      }
+      const { data: tenancy, error: tenancyError } = await getSupabaseAdmin()
+        .from('tenancies')
+        .select('id, landlord_id, status, end_date')
+        .eq('id', invitation.tenancy_id)
+        .maybeSingle();
+      const { data: occupant, error: occupantError } = await getSupabaseAdmin()
+        .from('tenancy_occupants')
+        .select('id, tenancy_id, email, user_id')
+        .eq('id', invitation.occupant_id)
+        .maybeSingle();
+      if (tenancyError || occupantError) return json({ error: tenancyError?.message || occupantError?.message }, 500);
+      if (!tenancy || tenancy.landlord_id !== invitation.created_by || !tenancyIsActive(tenancy)
+        || !occupant || occupant.tenancy_id !== tenancy.id
+        || normalizeEmail(occupant.email) !== normalizeEmail(invitation.email)) {
+        return json({ valid: false, status: 'invalid' }, 410);
       }
       return json({ valid: true, email: invitation.email, status: invitation.status });
     }
@@ -845,7 +947,7 @@ async function handle(request, { params }) {
       if (inviteToken) {
         const { data: validInvitation } = await admin
           .from('tenancy_invitations')
-          .select('email, status, expires_at')
+          .select('id, tenancy_id, occupant_id, email, status, expires_at, created_by')
           .eq('token_hash', hashInvitationToken(inviteToken))
           .maybeSingle();
         if (!validInvitation || validInvitation.status !== 'pending' || new Date(validInvitation.expires_at) <= new Date()) {
@@ -853,6 +955,16 @@ async function handle(request, { params }) {
         }
         if (normalizeEmail(validInvitation.email) !== email) {
           return json({ error: 'Signup email must match the invitation' }, 403);
+        }
+        const [{ data: tenancy, error: tenancyError }, { data: occupant, error: occupantError }] = await Promise.all([
+          admin.from('tenancies').select('id,landlord_id,status,end_date').eq('id', validInvitation.tenancy_id).maybeSingle(),
+          admin.from('tenancy_occupants').select('id,tenancy_id,email,user_id').eq('id', validInvitation.occupant_id).maybeSingle(),
+        ]);
+        if (tenancyError || occupantError) return json({ error: tenancyError?.message || occupantError?.message }, 500);
+        if (!tenancy || tenancy.landlord_id !== validInvitation.created_by || !tenancyIsActive(tenancy)
+          || !occupant || occupant.tenancy_id !== tenancy.id
+          || normalizeEmail(occupant.email) !== email) {
+          return json({ error: 'Invitation is not valid for an active tenancy' }, 410);
         }
         invitation = validInvitation;
       }
@@ -1068,7 +1180,10 @@ async function handle(request, { params }) {
         const { data: occupancy } = await admin.from('tenancy_occupants').select('tenancy_id').eq('user_id', user.id);
         const tenancyIds = [...new Set((occupancy || []).map((item) => item.tenancy_id).filter(Boolean))];
         if (tenancyIds.length === 0) return json({ ledger: [] });
-        tenancyQuery = tenancyQuery.in('id', tenancyIds);
+        tenancyQuery = tenancyQuery
+          .in('id', tenancyIds)
+          .eq('status', 'active')
+          .or(`end_date.is.null,end_date.gte.${new Date().toISOString().slice(0, 10)}`);
       }
       const { data: tenancies, error: tenancyError } = await tenancyQuery;
       if (tenancyError) return json({ error: tenancyError.message }, 500);
@@ -1085,6 +1200,41 @@ async function handle(request, { params }) {
         const expected = Number(tenancy.rent_amount || 0);
         const totalConfirmed = confirmed.reduce((sum, payment) => sum + Number(payment.amount || 0), 0);
         const balance = Math.max(0, expected - totalConfirmed);
+        const startDate = tenancy.start_date ? new Date(`${tenancy.start_date}T00:00:00`) : null;
+        const endDate = tenancy.end_date ? new Date(`${tenancy.end_date}T00:00:00`) : null;
+        const today = new Date();
+        const periodStart = startDate && startDate > new Date(today.getFullYear(), today.getMonth(), 1)
+          ? new Date(today.getFullYear(), today.getMonth(), 1)
+          : new Date(today.getFullYear(), today.getMonth(), 1);
+        const periodKeys = [];
+        const cursor = new Date(periodStart);
+        cursor.setDate(1);
+        for (let index = 0; index < 24 && cursor <= today; index += 1) {
+          if (!startDate || cursor >= new Date(startDate.getFullYear(), startDate.getMonth(), 1)) {
+            if (!endDate || cursor <= new Date(endDate.getFullYear(), endDate.getMonth(), 1)) {
+              periodKeys.push(`${cursor.getFullYear()}-${String(cursor.getMonth() + 1).padStart(2, '0')}-01`);
+            }
+          }
+          cursor.setMonth(cursor.getMonth() - 1);
+        }
+        const periodRows = periodKeys.map((period) => {
+          const periodPayments = confirmed.filter((payment) => {
+            const paymentDate = payment.rent_period || payment.payment_date;
+            return paymentDate && String(paymentDate).slice(0, 7) === period.slice(0, 7);
+          });
+          const paid = periodPayments.reduce((sum, payment) => sum + Number(payment.amount || 0), 0);
+          const due = expected;
+          const isOverdue = period < `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-01`;
+          return {
+            period,
+            due,
+            paid,
+            balance: Math.max(0, due - paid),
+            overdue: isOverdue && paid < due,
+            payments: periodPayments.map((payment) => payment.id),
+          };
+        }).reverse();
+        const overdueBalance = periodRows.filter((period) => period.overdue).reduce((sum, period) => sum + period.balance, 0);
         rows.push({
           tenancy_id: tenancy.id,
           property_id: tenancy.property_id,
@@ -1093,8 +1243,9 @@ async function handle(request, { params }) {
           rent_due_day: tenancy.rent_due_day || null,
           rent_change_history: tenancy.rent_change_history || [],
           total_confirmed_paid: totalConfirmed,
-          outstanding_balance: balance,
-          arrears: balance > 0,
+          outstanding_balance: Math.max(overdueBalance, balance),
+          arrears: Math.max(overdueBalance, balance) > 0,
+          period_rows: periodRows,
           payment_history: recorded.map((payment) => ({
             id: payment.id,
             amount: payment.amount,
@@ -1111,9 +1262,16 @@ async function handle(request, { params }) {
 
     if (path === 'activity-logs' && method === 'GET') {
       if (profile?.role !== 'landlord') return json({ error: 'Unauthorized' }, 403);
+      const { data: ownedProperties } = await admin
+        .from('properties')
+        .select('id')
+        .eq('landlord_id', user.id);
+      const propertyIds = (ownedProperties || []).map((property) => property.id);
+      if (!propertyIds.length) return json({ activity_logs: [] });
       const { data, error } = await admin
         .from('activity_logs')
         .select('*, user:profiles(name,email), property:properties(address_line1,postcode)')
+        .in('property_id', propertyIds)
         .order('created_at', { ascending: false })
         .limit(30);
       if (error) return json({ error: error.message }, 500);
@@ -1130,11 +1288,16 @@ async function handle(request, { params }) {
       if (tenancyIds.length === 0) return json({ tenant: { name: profile.name || user.email }, tenancy: null, property: null, landlord: null, room: null, inspections: [], maintenance: [], unread_messages: 0, unread_notifications: 0 });
 
       const { data: tenancies } = await admin.from('tenancies').select('*').in('id', tenancyIds).order('created_at', { ascending: false });
-      const tenancy = (tenancies || []).find((item) => item.status === 'active') || tenancies?.[0];
+      const tenancy = (tenancies || []).find(tenancyIsActive) || null;
       if (!tenancy) return json({ tenant: { name: profile.name || user.email }, tenancy: null, property: null, landlord: null, room: null, inspections: [], maintenance: [], unread_messages: 0, unread_notifications: 0 });
 
-      const [{ data: property }, { data: landlord }, { data: assignments }, { data: inspections }, { data: maintenance }, { count: unreadMessages }, { count: unreadNotifications }] = await Promise.all([
-        admin.from('properties').select('*').eq('id', tenancy.property_id).maybeSingle(),
+      const [{ data: property }, { data: building }, { data: landlord }, { data: assignments }, { data: inspections }, { data: maintenance }, { count: unreadMessages }, { count: unreadNotifications }] = await Promise.all([
+        tenancy.property_id
+          ? admin.from('properties').select('*').eq('id', tenancy.property_id).maybeSingle()
+          : Promise.resolve({ data: null }),
+        tenancy.building_id
+          ? admin.from('buildings').select('id,name,address_line1,address_line2,city,postcode').eq('id', tenancy.building_id).maybeSingle()
+          : Promise.resolve({ data: null }),
         admin.from('profiles').select('id,name,email,phone').eq('id', tenancy.landlord_id).maybeSingle(),
         admin.from('tenancy_room_assignments').select('room_id, rooms(*)').eq('tenancy_id', tenancy.id).is('ended_at', null),
         admin.from('inspections').select('*').eq('tenancy_id', tenancy.id).gte('scheduled_at', new Date().toISOString()).neq('status', 'cancelled').order('scheduled_at', { ascending: true }).limit(10),
@@ -1144,16 +1307,60 @@ async function handle(request, { params }) {
       ]);
       const room = assignments?.[0]?.rooms || null;
       const occupant = occupancy.find((item) => item.tenancy_id === tenancy.id);
+      const { data: buildingProperties } = tenancy.scope === 'building' && tenancy.building_id
+        ? await admin.from('properties').select('id,name,address_line1,unit_name,building_id').eq('building_id', tenancy.building_id).eq('landlord_id', tenancy.landlord_id).is('archived_at', null)
+        : { data: [] };
       return json({
         tenant: { name: occupant ? [occupant.first_name, occupant.last_name].filter(Boolean).join(' ').trim() || profile.name || user.email : profile.name || user.email, email: occupant?.email || user.email },
         tenancy,
         property,
+        building,
+        building_properties: buildingProperties || [],
         landlord: landlord ? { name: landlord.name, email: landlord.email, phone: landlord.phone } : null,
         room,
         inspections: inspections || [],
         maintenance: maintenance || [],
         unread_messages: unreadMessages || 0,
         unread_notifications: unreadNotifications || 0,
+      });
+    }
+
+    if (path === 'tenant/tenancies' && method === 'GET') {
+      if (profile?.role !== 'tenant') return json({ error: 'Tenant access required' }, 403);
+      const { data: occupancy, error: occupancyError } = await admin
+        .from('tenancy_occupants')
+        .select('tenancy_id,first_name,last_name,email,is_lead')
+        .eq('user_id', user.id);
+      if (occupancyError) return json({ error: occupancyError.message }, 500);
+      const tenancyIds = [...new Set((occupancy || []).map((item) => item.tenancy_id).filter(Boolean))];
+      if (tenancyIds.length === 0) return json({ tenancies: [] });
+      const { data: tenancies, error: tenancyError } = await admin
+        .from('tenancies')
+        .select('*')
+        .in('id', tenancyIds)
+        .order('created_at', { ascending: false });
+      if (tenancyError) return json({ error: tenancyError.message }, 500);
+      const activeTenancies = (tenancies || []).filter(tenancyIsActive);
+      const propertyIds = [...new Set(activeTenancies.map((tenancy) => tenancy.property_id).filter(Boolean))];
+      const buildingIds = [...new Set(activeTenancies.map((tenancy) => tenancy.building_id).filter(Boolean))];
+      const [{ data: properties, error: propertiesError }, { data: buildings, error: buildingsError }] = await Promise.all([
+        propertyIds.length
+          ? admin.from('properties').select('id,name,address_line1,building_id').in('id', propertyIds).is('archived_at', null)
+          : Promise.resolve({ data: [], error: null }),
+        buildingIds.length
+          ? admin.from('buildings').select('id,name,address_line1').in('id', buildingIds).is('archived_at', null)
+          : Promise.resolve({ data: [], error: null }),
+      ]);
+      if (propertiesError || buildingsError) return json({ error: propertiesError?.message || buildingsError?.message }, 500);
+      const propertyById = new Map((properties || []).map((property) => [property.id, property]));
+      const buildingById = new Map((buildings || []).map((building) => [building.id, building]));
+      return json({
+        tenancies: activeTenancies.map((tenancy) => ({
+          ...tenancy,
+          property: propertyById.get(tenancy.property_id) || null,
+          building: buildingById.get(tenancy.building_id) || null,
+          occupant: (occupancy || []).find((item) => item.tenancy_id === tenancy.id) || null,
+        })),
       });
     }
 
@@ -1180,14 +1387,7 @@ async function handle(request, { params }) {
       let q = admin.from('properties').select('*').is('archived_at', null).order('created_at', { ascending: false });
       if (profile?.role === 'landlord') q = q.eq('landlord_id', user.id);
       else {
-        const { data: occupancy } = await admin
-          .from('tenancy_occupants')
-          .select('tenancy_id')
-          .eq('user_id', user.id);
-        const tenancyIds = [...new Set((occupancy || []).map((item) => item.tenancy_id).filter(Boolean))];
-        if (tenancyIds.length === 0) return json({ properties: [] });
-        const { data: tenancies } = await admin.from('tenancies').select('property_id').in('id', tenancyIds);
-        const ids = [...new Set((tenancies || []).map((item) => item.property_id).filter(Boolean))];
+        const ids = await getTenantPropertyIds(admin, user.id);
         if (ids.length === 0) return json({ properties: [] });
         q = q.in('id', ids);
       }
@@ -1207,7 +1407,7 @@ async function handle(request, { params }) {
         return json({ error: error.message }, 400);
       }
       try {
-        await signStorageReferences(admin, 'property-photos', photoPaths);
+        await signStorageReferences(admin, 'property-photos', photoPaths, 900, user.id);
       } catch (error) {
         return json({ error: error.message }, 500);
       }
@@ -1222,6 +1422,7 @@ async function handle(request, { params }) {
           property_type: body.property_type || null,
           bedrooms: body.bedrooms == null ? null : Number(body.bedrooms),
           bathrooms: body.bathrooms == null ? null : Number(body.bathrooms),
+          floor_count: body.floor_count == null ? null : Number(body.floor_count),
           description: body.description || null,
           area_sqm: body.area_sqm == null ? null : Number(body.area_sqm),
           address_line1: body.address_line1,
@@ -1249,23 +1450,33 @@ async function handle(request, { params }) {
         .maybeSingle();
       if (!property) return json({ error: 'Property not found or not authorized' }, 404);
 
-      const [{ data: tenanciesForProperty }, { data: activeTenancies }, { data: occupants }, { data: activeAssignments }, { data: inspections }, { data: maintenance }, { data: documents }, { data: inventories }] = await Promise.all([
+      const [{ data: tenanciesForProperty }, { data: activeTenancies }, { data: activeAssignments }, { data: inspections }, { data: maintenance }, { data: documents }, { data: inventories }] = await Promise.all([
         admin.from('tenancies').select('id').eq('property_id', propertyId),
         admin.from('tenancies').select('id,end_date').eq('property_id', propertyId).eq('status', 'active'),
-        admin.from('tenancy_occupants').select('id, tenancy_id, tenancies!inner(property_id)').eq('tenancies.property_id', propertyId),
         admin.from('tenancy_room_assignments').select('id, tenancies!inner(property_id)').eq('tenancies.property_id', propertyId).is('ended_at', null),
         admin.from('inspections').select('id').eq('property_id', propertyId),
         admin.from('maintenance_requests').select('id').eq('property_id', propertyId),
         admin.from('documents').select('id').eq('property_id', propertyId),
         admin.from('inventories').select('id').eq('property_id', propertyId),
       ]);
+      const { data: activeBuildingTenancies, error: buildingTenancyError } = property.building_id
+        ? await admin.from('tenancies').select('id,status,end_date').eq('building_id', property.building_id).eq('scope', 'building')
+        : { data: [], error: null };
+      if (buildingTenancyError) return json({ error: buildingTenancyError.message }, 500);
+      const liveTenancies = [...(activeTenancies || []), ...(activeBuildingTenancies || [])]
+        .filter(tenancyIsActive);
+      const liveTenancyIds = [...new Set(liveTenancies.map((tenancy) => tenancy.id))];
+      const { data: activeOccupants, error: activeOccupantsError } = liveTenancyIds.length
+        ? await admin.from('tenancy_occupants').select('id').in('tenancy_id', liveTenancyIds).not('user_id', 'is', null)
+        : { data: [], error: null };
+      if (activeOccupantsError) return json({ error: activeOccupantsError.message }, 500);
       const tenancyIds = (tenanciesForProperty || []).map((tenancy) => tenancy.id);
       const { data: payments } = tenancyIds.length
         ? await admin.from('payments').select('id').in('tenancy_id', tenancyIds)
         : { data: [] };
       const blockers = {
-        active_tenancies: (activeTenancies || []).filter((tenancy) => !tenancy.end_date || tenancy.end_date >= new Date().toISOString().slice(0, 10)).length,
-        current_occupants: occupants?.length || 0,
+        active_tenancies: liveTenancyIds.length,
+        current_occupants: activeOccupants?.length || 0,
         active_room_assignments: activeAssignments?.length || 0,
         rent_records: payments?.length || 0,
         inspections: inspections?.length || 0,
@@ -1308,7 +1519,7 @@ async function handle(request, { params }) {
     // ===== BUILDINGS =====
     if (path === 'buildings' && method === 'GET') {
       if (profile?.role !== 'landlord') return json({ error: 'Only landlords can view buildings' }, 403);
-      const { data, error } = await admin.from('buildings').select('*').eq('landlord_id', user.id).order('created_at', { ascending: false });
+      const { data, error } = await admin.from('buildings').select('*').eq('landlord_id', user.id).is('archived_at', null).order('created_at', { ascending: false });
       if (error) return json({ error: error.message }, 500);
       return json({ buildings: data || [] });
     }
@@ -1317,6 +1528,12 @@ async function handle(request, { params }) {
       if (profile?.role !== 'landlord') return json({ error: 'Only landlords can create buildings' }, 403);
       const body = await request.json();
       if (!body.name || !body.address_line1) return json({ error: 'name and address_line1 required' }, 400);
+      let photoPaths;
+      try {
+        photoPaths = validateOwnedStorageReferences(user.id, 'property-photos', body.photo_urls ?? []);
+      } catch (error) {
+        return json({ error: error.message }, 400);
+      }
       const { data, error } = await admin.from('buildings').insert({
         landlord_id: user.id,
         name: body.name,
@@ -1327,7 +1544,8 @@ async function handle(request, { params }) {
         postcode: body.postcode || null,
         country: body.country || 'GB',
         description: body.description || null,
-        photo_urls: Array.isArray(body.photo_urls) ? body.photo_urls : [],
+        photo_urls: photoPaths,
+        floor_count: body.floor_count == null ? null : Number(body.floor_count),
         shared_facilities: Array.isArray(body.shared_facilities) ? body.shared_facilities : [],
       }).select().single();
       if (error) return json({ error: error.message }, 400);
@@ -1337,7 +1555,7 @@ async function handle(request, { params }) {
     const buildingMatch = path.match(/^buildings\/([^/]+)$/);
     if (buildingMatch && method === 'GET') {
       if (profile?.role !== 'landlord') return json({ error: 'Only landlords can view buildings' }, 403);
-      const { data: building, error } = await admin.from('buildings').select('*').eq('id', buildingMatch[1]).eq('landlord_id', user.id).maybeSingle();
+      const { data: building, error } = await admin.from('buildings').select('*').eq('id', buildingMatch[1]).eq('landlord_id', user.id).is('archived_at', null).maybeSingle();
       if (error) return json({ error: error.message }, 500);
       if (!building) return json({ error: 'Not found' }, 404);
       const [{ data: properties }, { data: communalAreas }] = await Promise.all([
@@ -1350,23 +1568,55 @@ async function handle(request, { params }) {
     if (buildingMatch && method === 'PATCH') {
       if (profile?.role !== 'landlord') return json({ error: 'Only landlords can modify buildings' }, 403);
       const body = await request.json();
-      const allowed = ['name', 'building_type', 'address_line1', 'address_line2', 'city', 'postcode', 'country', 'description', 'photo_urls', 'shared_facilities'];
+      const allowed = ['name', 'building_type', 'address_line1', 'address_line2', 'city', 'postcode', 'country', 'description', 'photo_urls', 'shared_facilities', 'floor_count'];
       const updates = Object.fromEntries(Object.entries(body).filter(([key]) => allowed.includes(key)));
+      if (updates.photo_urls !== undefined) {
+        try {
+          updates.photo_urls = validateOwnedStorageReferences(user.id, 'property-photos', updates.photo_urls);
+        } catch (error) {
+          return json({ error: error.message }, 400);
+        }
+      }
       updates.updated_at = new Date().toISOString();
-      const { data, error } = await admin.from('buildings').update(updates).eq('id', buildingMatch[1]).eq('landlord_id', user.id).select().single();
+      const { data, error } = await admin.from('buildings').update(updates).eq('id', buildingMatch[1]).eq('landlord_id', user.id).is('archived_at', null).select().single();
       if (error) return json({ error: error.message }, 400);
       return json({ building: data });
     }
 
     if (buildingMatch && method === 'DELETE') {
-      if (profile?.role !== 'landlord') return json({ error: 'Only landlords can delete buildings' }, 403);
-      const { data: building } = await admin.from('buildings').select('id').eq('id', buildingMatch[1]).eq('landlord_id', user.id).maybeSingle();
+      if (profile?.role !== 'landlord') return json({ error: 'Only landlords can archive buildings' }, 403);
+      const { data: building } = await admin.from('buildings').select('id').eq('id', buildingMatch[1]).eq('landlord_id', user.id).is('archived_at', null).maybeSingle();
       if (!building) return json({ error: 'Not found' }, 404);
-      const { count } = await admin.from('properties').select('id', { count: 'exact', head: true }).eq('building_id', building.id);
-      if (count && count > 0) return json({ error: 'Remove or reassign building units before deleting the building' }, 409);
-      const { error } = await admin.from('buildings').delete().eq('id', building.id);
-      if (error) return json({ error: error.message }, 500);
-      return json({ success: true });
+      const { data: units, error: unitsError } = await admin.from('properties').select('id').eq('building_id', building.id);
+      if (unitsError) return json({ error: unitsError.message }, 500);
+      const unitIds = (units || []).map((unit) => unit.id);
+      const [{ data: buildingTenancies, error: buildingTenancyError }, { data: unitTenancies, error: unitTenancyError }] = await Promise.all([
+        admin.from('tenancies').select('id,status,end_date').eq('building_id', building.id),
+        unitIds.length
+          ? admin.from('tenancies').select('id,status,end_date').in('property_id', unitIds)
+          : Promise.resolve({ data: [], error: null }),
+      ]);
+      if (buildingTenancyError || unitTenancyError) return json({ error: buildingTenancyError?.message || unitTenancyError?.message }, 500);
+      const activeTenancies = [...(buildingTenancies || []), ...(unitTenancies || [])].filter(tenancyIsActive);
+      if (activeTenancies.length) return json({ error: 'Building cannot be archived while active tenancies exist', active_tenancies: activeTenancies.length }, 409);
+      const archivedAt = new Date().toISOString();
+      const { error: archiveError } = await admin.from('buildings').update({
+        archived_at: archivedAt,
+        archived_by: user.id,
+        archive_reason: 'landlord_requested_removal',
+        updated_at: archivedAt,
+      }).eq('id', building.id).eq('landlord_id', user.id);
+      if (archiveError) return json({ error: archiveError.message }, 500);
+      if (unitIds.length) {
+        const { error: unitArchiveError } = await admin.from('properties').update({
+          archived_at: archivedAt,
+          archived_by: user.id,
+          archive_reason: 'parent_building_archived',
+          updated_at: archivedAt,
+        }).in('id', unitIds).eq('landlord_id', user.id).is('archived_at', null);
+        if (unitArchiveError) return json({ error: unitArchiveError.message }, 500);
+      }
+      return json({ success: true, archived: true });
     }
 
     // ===== ROOMS =====
@@ -1431,14 +1681,14 @@ async function handle(request, { params }) {
     }
 
     if (roomMatch && method === 'DELETE') {
-      if (profile?.role !== 'landlord') return json({ error: 'Only landlords can delete rooms' }, 403);
+      if (profile?.role !== 'landlord') return json({ error: 'Only landlords can archive rooms' }, 403);
       const { data: room } = await admin.from('rooms').select('*, properties!inner(landlord_id)').eq('id', roomMatch[1]).maybeSingle();
       if (!room || room.properties?.landlord_id !== user.id) return json({ error: 'Room not found or not authorized' }, 403);
       const { count } = await admin.from('tenancy_room_assignments').select('id', { count: 'exact', head: true }).eq('room_id', roomMatch[1]).is('ended_at', null);
-      if (count && count > 0) return json({ error: 'Cannot delete a room with an active tenancy' }, 409);
-      const { error } = await admin.from('rooms').delete().eq('id', roomMatch[1]);
+      if (count && count > 0) return json({ error: 'Cannot archive a room with an active tenancy assignment' }, 409);
+      const { data, error } = await admin.from('rooms').update({ archived_at: new Date().toISOString(), updated_at: new Date().toISOString() }).eq('id', roomMatch[1]).select().single();
       if (error) return json({ error: error.message }, 500);
-      return json({ success: true });
+      return json({ success: true, room: data, archived: true });
     }
 
     // ===== COMMUNAL AREAS =====
@@ -1447,13 +1697,20 @@ async function handle(request, { params }) {
       const buildingId = url.searchParams.get('building_id');
       const propertyId = url.searchParams.get('property_id');
       if (profile?.role !== 'landlord') {
-        const { data: occupancy } = await admin.from('tenancy_occupants').select('tenancy_id').eq('user_id', user.id);
-        const tenancyIds = (occupancy || []).map((item) => item.tenancy_id);
+        const { data: occupancy, error: occupancyError } = await admin.from('tenancy_occupants').select('tenancy_id').eq('user_id', user.id);
+        if (occupancyError) return json({ error: occupancyError.message }, 500);
+        const tenancyIds = [...new Set((occupancy || []).map((item) => item.tenancy_id).filter(Boolean))];
         if (!tenancyIds.length) return json({ communal_areas: [] });
-        const { data: tenancies } = await admin.from('tenancies').select('property_id').in('id', tenancyIds);
-        const propertyIds = [...new Set((tenancies || []).map((item) => item.property_id))];
-        if (!propertyIds.length) return json({ communal_areas: [] });
-        const { data, error } = await admin.from('communal_areas').select('*').in('property_id', propertyIds);
+        const { data: tenancies, error: tenancyError } = await admin.from('tenancies').select('id,property_id,building_id,scope,status,end_date').in('id', tenancyIds);
+        if (tenancyError) return json({ error: tenancyError.message }, 500);
+        const activeTenancies = (tenancies || []).filter(tenancyIsActive);
+        const propertyIds = [...new Set(activeTenancies.map((item) => item.property_id).filter(Boolean))];
+        const buildingIds = [...new Set(activeTenancies.map((item) => item.building_id).filter(Boolean))];
+        const clauses = [];
+        if (propertyIds.length) clauses.push(`property_id.in.(${propertyIds.join(',')})`);
+        if (buildingIds.length) clauses.push(`building_id.in.(${buildingIds.join(',')})`);
+        if (!clauses.length) return json({ communal_areas: [] });
+        const { data, error } = await admin.from('communal_areas').select('*').or(clauses.join(','));
         if (error) return json({ error: error.message }, 500);
         return json({ communal_areas: data || [] });
       }
@@ -1498,12 +1755,8 @@ async function handle(request, { params }) {
       if (profile?.role === 'landlord') {
         if (property.landlord_id !== user.id) return json({ error: 'Not authorized' }, 403);
       } else {
-        const { data: occupancy } = await admin.from('tenancy_occupants').select('tenancy_id').eq('user_id', user.id).limit(20);
-        const tenancyIds = (occupancy || []).map((item) => item.tenancy_id);
-        const linkedTenancy = tenancyIds.length
-          ? await admin.from('tenancies').select('id').eq('property_id', id).in('id', tenancyIds).limit(1)
-          : null;
-        if (!linkedTenancy?.data?.length) return json({ error: 'Not authorized' }, 403);
+        const accessiblePropertyIds = await getTenantPropertyIds(admin, user.id);
+        if (!accessiblePropertyIds.includes(id)) return json({ error: 'Not authorized' }, 403);
       }
       let tenancies = [];
       let inventories = [];
@@ -1516,18 +1769,40 @@ async function handle(request, { params }) {
         const occupancy = await admin.from('tenancy_occupants').select('tenancy_id').eq('user_id', user.id);
         const tenancyIds = [...new Set((occupancy.data || []).map((item) => item.tenancy_id).filter(Boolean))];
         if (tenancyIds.length) {
-          const tenancyResult = await admin.from('tenancies').select('*').in('id', tenancyIds).eq('property_id', id);
-          tenancies = tenancyResult.data || [];
+          const tenancyResult = await admin
+            .from('tenancies')
+            .select('*')
+            .in('id', tenancyIds);
+          tenancies = (tenancyResult.data || []).filter((tenancy) => tenancyIsActive(tenancy)
+            && (tenancy.property_id === id
+              || (tenancy.scope === 'building' && property.building_id && tenancy.building_id === property.building_id)));
         }
+      }
+      const { data: roomsLinked, error: roomsError } = await admin.from('rooms').select('*').eq('property_id', id).is('archived_at', null).order('created_at', { ascending: true });
+      if (roomsError) return json({ error: roomsError.message }, 500);
+      let rooms = roomsLinked || [];
+      if (profile?.role === 'tenant') {
+        const { data: roomAssignments, error: roomAssignmentsError } = await admin
+          .from('tenancy_room_assignments')
+          .select('room_id')
+          .in('tenancy_id', (tenancies || []).map((tenancy) => tenancy.id))
+          .is('ended_at', null);
+        if (roomAssignmentsError) return json({ error: roomAssignmentsError.message }, 500);
+        const allowedRoomIds = new Set((roomAssignments || []).map((assignment) => assignment.room_id));
+        rooms = rooms.filter((room) => allowedRoomIds.has(room.id));
       }
       const { data: inventoriesLinked } = await admin.from('inventories').select('*').eq('property_id', id).order('created_at', { ascending: false });
       let { data: inspections } = await admin.from('inspections').select('*').eq('property_id', id).order('created_at', { ascending: false });
       let { data: issues } = await admin.from('issues').select('*').eq('property_id', id).order('created_at', { ascending: false });
-      let { data: compliance } = await admin.from('compliance_items').select('*').eq('property_id', id);
-      let { data: contracts } = await admin
-        .from('contracts')
-        .select('*, tenancies!inner(property_id)')
-        .eq('tenancies.property_id', id);
+      let complianceQuery = admin.from('compliance_items').select('*');
+      complianceQuery = property.building_id
+        ? complianceQuery.or(`property_id.eq.${id},building_id.eq.${property.building_id}`)
+        : complianceQuery.eq('property_id', id);
+      let { data: compliance } = await complianceQuery;
+      const propertyTenancyIds = [...new Set((tenancies || []).map((tenancy) => tenancy.id))];
+      let { data: contracts } = propertyTenancyIds.length
+        ? await admin.from('contracts').select('*').in('tenancy_id', propertyTenancyIds)
+        : { data: [], error: null };
       if (profile?.role === 'tenant') {
         const tenancyIds = [...new Set((tenancies || []).map((tenancy) => tenancy.id))];
         const { data: shares, error: sharesError } = tenancyIds.length
@@ -1543,18 +1818,34 @@ async function handle(request, { params }) {
         );
         const tenancyIdsForProperty = new Set(tenancies.map((tenancy) => tenancy.id));
         inspections = (inspections || []).filter((inspection) =>
-          inspection.created_by === user.id || (inspection.tenancy_id && tenancyIdsForProperty.has(inspection.tenancy_id))
+          inspection.tenancy_id && tenancyIdsForProperty.has(inspection.tenancy_id)
         );
         issues = (issues || []).filter((issue) =>
-          issue.created_by === user.id || (issue.tenancy_id && tenancyIdsForProperty.has(issue.tenancy_id))
+          issue.tenancy_id && tenancyIdsForProperty.has(issue.tenancy_id)
         );
-        compliance = (compliance || []);
+        compliance = (compliance || []).filter((item) => item.shared_with_tenant
+          && item.document_status === 'verified_by_landlord'
+          && (!item.tenancy_id || tenancyIdsForProperty.has(item.tenancy_id)));
         contracts = (contracts || []).filter((contract) => tenancies.some((tenancy) => tenancy.id === contract.tenancy_id));
       }
       const propertyWithPhotos = await signPropertyPhotos(admin, property);
+      const contractTenancyIds = [...new Set((contracts || []).map((contract) => contract.tenancy_id).filter(Boolean))];
+      const [{ data: contractTenancies }, { data: contractOccupants }] = contractTenancyIds.length
+        ? await Promise.all([
+          admin.from('tenancies').select('id, landlord_id, tenant_id').in('id', contractTenancyIds),
+          admin.from('tenancy_occupants').select('tenancy_id, user_id').in('tenancy_id', contractTenancyIds).not('user_id', 'is', null),
+        ])
+        : [{ data: [] }, { data: [] }];
+      const contractOwnersByTenancy = new Map();
+      for (const tenancy of contractTenancies || []) {
+        contractOwnersByTenancy.set(tenancy.id, new Set([tenancy.landlord_id, tenancy.tenant_id].filter(Boolean)));
+      }
+      for (const occupant of contractOccupants || []) {
+        contractOwnersByTenancy.get(occupant.tenancy_id)?.add(occupant.user_id);
+      }
       const tenantTenancyIds = new Set((tenancies || []).map((tenancy) => tenancy.id));
       const signedInventories = await Promise.all((inventories || []).map(async (inventory) => {
-        const photos = await signStorageReferences(admin, 'property-evidence', inventory.photos_json || []);
+        const photos = await signStorageReferences(admin, 'property-evidence', inventory.photos_json || [], 900, inventory.created_by || []);
         return { ...inventory, photos_json: photos, photos };
       }));
       const signedInspections = await Promise.all((inspections || []).map(async (inspection) => {
@@ -1563,27 +1854,36 @@ async function handle(request, { params }) {
           || inspection.created_by === user.id;
         return {
           ...inspection,
-          before_photos_json: canSeePhotos ? await signStorageReferences(admin, 'inspections', inspection.before_photos_json || []) : [],
-          after_photos_json: canSeePhotos ? await signStorageReferences(admin, 'inspections', inspection.after_photos_json || []) : [],
+          before_photos_json: canSeePhotos ? await signStorageReferences(admin, 'inspections', inspection.before_photos_json || [], 900, inspection.created_by || []) : [],
+          after_photos_json: canSeePhotos ? await signStorageReferences(admin, 'inspections', inspection.after_photos_json || [], 900, inspection.created_by || []) : [],
         };
       }));
       const signedIssues = await Promise.all((issues || []).map(async (issue) => ({
         ...issue,
-        photos_json: await signStorageReferences(admin, 'issues', issue.photos_json || []),
+        photos_json: await signStorageReferences(admin, 'issues', issue.photos_json || [], 900, issue.created_by || []),
       })));
       const signedContracts = await Promise.all((contracts || []).map(async (contract) => ({
         ...contract,
         file_url: contract.file_path || contract.file_url
-          ? await createAuthorizedStorageUrl(admin, 'contracts', contract.file_path || contract.file_url, 900)
+          ? await createAuthorizedStorageUrl(admin, 'contracts', contract.file_path || contract.file_url, 900, [
+            ...(contractOwnersByTenancy.get(contract.tenancy_id) || []),
+          ])
           : contract.file_url,
+      })));
+      const signedCompliance = await Promise.all((compliance || []).map(async (item) => ({
+        ...item,
+        file_url: item.file_path
+          ? await createAuthorizedStorageUrl(admin, 'documents', item.file_path, 900, item.uploaded_by || [])
+          : null,
       })));
       return json({
         property: propertyWithPhotos,
         tenancies: tenancies || [],
+        rooms,
         inventories: signedInventories,
         inspections: signedInspections,
         issues: signedIssues,
-        compliance: compliance || [],
+        compliance: signedCompliance,
         contracts: signedContracts,
       });
     }
@@ -1591,7 +1891,7 @@ async function handle(request, { params }) {
     if (propMatch && method === 'PATCH') {
       if (profile?.role !== 'landlord') return json({ error: 'Only landlords can modify properties' }, 403);
       const id = propMatch[1];
-      const { data: existing, error: existingError } = await admin.from('properties').select('landlord_id, name, address_line1, address_line2, city, postcode, country, photo_urls').eq('id', id).maybeSingle();
+      const { data: existing, error: existingError } = await admin.from('properties').select('landlord_id, name, address_line1, address_line2, city, postcode, country, photo_urls, property_type, bedrooms, bathrooms, floor_count, description, area_sqm').eq('id', id).maybeSingle();
       if (existingError) return json({ error: existingError.message }, 500);
       if (!existing) return json({ error: 'Not found' }, 404);
       if (existing.landlord_id !== user.id) return json({ error: 'Not authorized' }, 403);
@@ -1604,7 +1904,7 @@ async function handle(request, { params }) {
           return json({ error: error.message }, 400);
         }
         try {
-          await signStorageReferences(admin, 'property-photos', photoPaths);
+          await signStorageReferences(admin, 'property-photos', photoPaths, 900, user.id);
         } catch (error) {
           return json({ error: error.message }, 500);
         }
@@ -1616,23 +1916,17 @@ async function handle(request, { params }) {
         city: body.city !== undefined ? body.city : existing.city,
         postcode: body.postcode !== undefined ? body.postcode : existing.postcode,
         country: body.country !== undefined ? body.country : existing.country,
+        property_type: body.property_type !== undefined ? body.property_type : existing.property_type,
+        bedrooms: body.bedrooms !== undefined ? (body.bedrooms === null ? null : Number(body.bedrooms)) : existing.bedrooms,
+        bathrooms: body.bathrooms !== undefined ? (body.bathrooms === null ? null : Number(body.bathrooms)) : existing.bathrooms,
+        floor_count: body.floor_count !== undefined ? (body.floor_count === null ? null : Number(body.floor_count)) : existing.floor_count,
+        description: body.description !== undefined ? body.description : existing.description,
+        area_sqm: body.area_sqm !== undefined ? (body.area_sqm === null ? null : Number(body.area_sqm)) : existing.area_sqm,
         photo_urls: photoPaths !== undefined ? photoPaths : existing.photo_urls,
       };
       const { data: updated, error: updateError } = await admin.from('properties').update(updates).eq('id', id).select().single();
       if (updateError) return json({ error: updateError.message }, 400);
       return json({ property: await signPropertyPhotos(admin, updated) });
-    }
-
-    if (propMatch && method === 'DELETE') {
-      if (profile?.role !== 'landlord') return json({ error: 'Only landlords can delete properties' }, 403);
-      const id = propMatch[1];
-      const { data: existing, error: existingError } = await admin.from('properties').select('landlord_id').eq('id', id).maybeSingle();
-      if (existingError) return json({ error: existingError.message }, 500);
-      if (!existing) return json({ error: 'Not found' }, 404);
-      if (existing.landlord_id !== user.id) return json({ error: 'Not authorized' }, 403);
-      const { error: deleteError } = await admin.from('properties').delete().eq('id', id);
-      if (deleteError) return json({ error: deleteError.message }, 500);
-      return json({ success: true });
     }
 
     // ===== TENANCIES =====
@@ -1705,6 +1999,11 @@ async function handle(request, { params }) {
         const { data: ownedProperty } = await admin.from('properties').select('id, building_id').eq('id', body.property_id).eq('landlord_id', user.id).maybeSingle();
         if (!ownedProperty) return json({ error: 'Property not found or not authorized' }, 403);
         if (scope === 'flat_unit' && !ownedProperty.building_id) return json({ error: 'This property is not configured as an individual flat/unit' }, 400);
+        if (scope === 'flat_unit' && body.building_id !== ownedProperty.building_id) return json({ error: 'Flat/unit tenancy must use the property’s building' }, 400);
+        if (scope === 'flat_unit') {
+          const { data: ownedBuilding } = await admin.from('buildings').select('id').eq('id', ownedProperty.building_id).eq('landlord_id', user.id).is('archived_at', null).maybeSingle();
+          if (!ownedBuilding) return json({ error: 'The property building is not managed by this landlord' }, 403);
+        }
         if (scope === 'standalone' && ownedProperty.building_id) return json({ error: 'Use the individual flat/unit scope for a property inside a building' }, 400);
       }
 
@@ -1983,38 +2282,23 @@ async function handle(request, { params }) {
       const body = await request.json();
       const token = String(body.token || '').trim();
       if (!token) return json({ error: 'Invitation token required' }, 400);
-      const { data: invitation } = await admin
-        .from('tenancy_invitations')
-        .select('id, tenancy_id, occupant_id, email, status, expires_at, created_by')
-        .eq('token_hash', hashInvitationToken(token))
-        .maybeSingle();
-      if (!invitation) return json({ error: 'Invitation is invalid' }, 404);
-      if (normalizeEmail(invitation.email) !== normalizeEmail(user.email)) return json({ error: 'Invitation belongs to a different email address' }, 403);
-      if (invitation.status !== 'pending') return json({ error: 'Invitation is no longer pending' }, 410);
-      if (new Date(invitation.expires_at) <= new Date()) {
-        await admin.from('tenancy_invitations').update({ status: 'expired', updated_at: new Date().toISOString() }).eq('id', invitation.id);
-        return json({ error: 'Invitation has expired' }, 410);
+      const { data: acceptance, error: acceptanceError } = await admin.rpc('accept_tenancy_invitation', {
+        p_token_hash: hashInvitationToken(token),
+        p_user_id: user.id,
+        p_user_email: normalizeEmail(user.email),
+      });
+      if (acceptanceError) return json({ error: acceptanceError.message }, 500);
+      if (!acceptance?.success) {
+        return json({ error: acceptance?.error || 'Invitation could not be accepted' }, acceptance?.status || 409);
       }
-
-      await admin.from('tenancy_occupants').update({ user_id: user.id, updated_at: new Date().toISOString() }).eq('id', invitation.occupant_id);
-      const { data: occupant } = await admin.from('tenancy_occupants').select('is_lead').eq('id', invitation.occupant_id).maybeSingle();
-      if (occupant?.is_lead) {
-        await admin.from('tenancies').update({ tenant_id: user.id }).eq('id', invitation.tenancy_id);
-      }
-      await admin.from('profiles').update({ role: 'tenant' }).eq('id', user.id);
       await createNotification(admin, {
-        userId: invitation.created_by,
+        userId: acceptance.landlord_id,
         type: 'tenant_invitation_accepted',
         message: 'A tenant accepted their invitation.',
-        eventKey: `invitation_accepted:${invitation.id}`,
-        data: { invitation_id: invitation.id, tenancy_id: invitation.tenancy_id },
+        eventKey: `invitation_accepted:${acceptance.invitation_id}`,
+        data: { invitation_id: acceptance.invitation_id, tenancy_id: acceptance.tenancy_id },
       });
-      await admin.from('tenancy_invitations').update({
-        status: 'accepted',
-        accepted_at: new Date().toISOString(),
-        updated_at: new Date().toISOString(),
-      }).eq('id', invitation.id);
-      return json({ success: true, tenancy_id: invitation.tenancy_id });
+      return json({ success: true, tenancy_id: acceptance.tenancy_id });
     }
 
     const invitationMatch = path.match(/^invitations\/([^/]+)\/(resend|revoke)$/);
@@ -2025,19 +2309,36 @@ async function handle(request, { params }) {
       const { data: invitation } = await admin.from('tenancy_invitations').select('*').eq('id', invitationId).eq('created_by', user.id).maybeSingle();
       if (!invitation) return json({ error: 'Invitation not found' }, 404);
       if (action === 'revoke') {
-        await admin.from('tenancy_invitations').update({ status: 'revoked', revoked_at: new Date().toISOString(), updated_at: new Date().toISOString() }).eq('id', invitationId);
+        if (invitation.status !== 'pending') return json({ error: 'Only pending invitations can be revoked' }, 409);
+        const { data: revoked, error: revokeError } = await admin.from('tenancy_invitations').update({
+          status: 'revoked', revoked_at: new Date().toISOString(), updated_at: new Date().toISOString(),
+        }).eq('id', invitationId).eq('status', 'pending').select('id').maybeSingle();
+        if (revokeError) return json({ error: revokeError.message }, 500);
+        if (!revoked) return json({ error: 'Invitation status changed. Refresh and try again.' }, 409);
         return json({ success: true, status: 'revoked' });
       }
       if (invitation.status === 'accepted') return json({ error: 'Accepted invitations cannot be resent' }, 400);
+      const [{ data: tenancy, error: tenancyError }, { data: occupant, error: occupantError }] = await Promise.all([
+        admin.from('tenancies').select('id,landlord_id,status,end_date').eq('id', invitation.tenancy_id).maybeSingle(),
+        admin.from('tenancy_occupants').select('id,tenancy_id,email,user_id').eq('id', invitation.occupant_id).maybeSingle(),
+      ]);
+      if (tenancyError || occupantError) return json({ error: tenancyError?.message || occupantError?.message }, 500);
+      if (!tenancy || tenancy.landlord_id !== user.id || !tenancyIsActive(tenancy)
+        || !occupant || occupant.tenancy_id !== tenancy.id
+        || normalizeEmail(occupant.email) !== normalizeEmail(invitation.email)) {
+        return json({ error: 'Invitation is not valid for an active tenancy' }, 410);
+      }
       const token = createInvitationToken();
-      await admin.from('tenancy_invitations').update({
+      const { data: renewed, error: renewError } = await admin.from('tenancy_invitations').update({
         token_hash: hashInvitationToken(token),
         status: 'pending',
         expires_at: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString(),
         revoked_at: null,
         sent_at: new Date().toISOString(),
         updated_at: new Date().toISOString(),
-      }).eq('id', invitationId);
+      }).eq('id', invitationId).eq('status', invitation.status).select('id').maybeSingle();
+      if (renewError) return json({ error: renewError.message }, 500);
+      if (!renewed) return json({ error: 'Invitation status changed. Refresh and try again.' }, 409);
       const inviteLink = `${getAppBaseUrl()}/?inviteToken=${encodeURIComponent(token)}&inviteEmail=${encodeURIComponent(invitation.email)}`;
       let emailStatus = 'not_sent';
       let emailErrorMessage = null;
@@ -2212,15 +2513,32 @@ async function handle(request, { params }) {
 
     // ===== PROPERTY LINKS =====
     if (path === 'property-links' && method === 'GET') {
-      const { data, error } = await admin.from('property_links').select('*').order('created_at', { ascending: false });
+      let query = admin.from('property_links').select('*').order('created_at', { ascending: false });
+      if (profile?.role === 'landlord') {
+        query = query.eq('user_id', user.id);
+      } else {
+        return json({ property_links: [] });
+      }
+      const { data, error } = await query;
       if (error) return json({ error: error.message }, 500);
       return json({ property_links: data });
     }
 
     if (path === 'property-links' && method === 'POST') {
+      if (profile?.role !== 'landlord') return json({ error: 'Only landlords can save property links' }, 403);
       const body = await request.json();
       const { url, title, property_id } = body;
       if (!url) return json({ error: 'url required' }, 400);
+      if (property_id) {
+        const { data: property, error: propertyError } = await admin
+          .from('properties')
+          .select('id')
+          .eq('id', property_id)
+          .eq('landlord_id', user.id)
+          .maybeSingle();
+        if (propertyError) return json({ error: propertyError.message }, 500);
+        if (!property) return json({ error: 'Property not found or not authorized' }, 403);
+      }
       const { data, error } = await admin.from('property_links').insert({
         user_id: user.id,
         property_id: property_id || null,
@@ -2246,10 +2564,131 @@ async function handle(request, { params }) {
       return json({ applications: data });
     }
 
+    if (path === 'application-requirements' && method === 'GET') {
+      const url = new URL(request.url);
+      const tenancyId = url.searchParams.get('tenancy_id');
+      const propertyId = url.searchParams.get('property_id');
+      let query = admin.from('tenant_document_requirements').select('*').order('created_at', { ascending: true });
+      if (profile?.role === 'landlord') {
+        query = query.eq('landlord_id', user.id);
+      } else {
+        if (!tenancyId && !propertyId) return json({ requirements: [] });
+        if (tenancyId) {
+          const [{ data: occupancy, error: occupancyError }, { data: tenancy }] = await Promise.all([
+            admin
+            .from('tenancy_occupants')
+            .select('id')
+            .eq('tenancy_id', tenancyId)
+            .eq('user_id', user.id)
+            .maybeSingle(),
+            admin
+              .from('tenancies')
+              .select('landlord_id')
+              .eq('id', tenancyId)
+              .maybeSingle(),
+          ]);
+          if (occupancyError) return json({ error: occupancyError.message }, 500);
+          if (!occupancy) return json({ error: 'Not authorized for this tenancy' }, 403);
+          query = query
+            .eq('landlord_id', tenancy?.landlord_id)
+            .or(`tenancy_id.is.null,tenancy_id.eq.${tenancyId}`);
+        } else {
+          const accessibleIds = await getTenantPropertyIds(admin, user.id);
+          if (!accessibleIds.includes(propertyId)) return json({ error: 'Not authorized for this property' }, 403);
+          const { data: property } = await admin
+            .from('properties')
+            .select('landlord_id')
+            .eq('id', propertyId)
+            .maybeSingle();
+          if (!property?.landlord_id) return json({ requirements: [] });
+          const { data: tenancies } = await admin
+            .from('tenancies')
+            .select('id')
+            .eq('property_id', propertyId);
+          const tenancyIds = (tenancies || []).map((tenancy) => tenancy.id);
+          if (!tenancyIds.length) return json({ requirements: [] });
+          const { data: occupancy } = await admin
+            .from('tenancy_occupants')
+            .select('tenancy_id')
+            .eq('user_id', user.id)
+            .in('tenancy_id', tenancyIds);
+          const accessibleTenancyIds = new Set((occupancy || []).map((item) => item.tenancy_id));
+          if (!accessibleTenancyIds.size) return json({ requirements: [] });
+          query = query
+            .eq('landlord_id', property.landlord_id)
+            .or(`tenancy_id.is.null,tenancy_id.in.(${[...accessibleTenancyIds].join(',')})`);
+        }
+      }
+      if (tenancyId && profile?.role === 'landlord') query = query.eq('tenancy_id', tenancyId);
+      const { data, error } = await query;
+      if (error) return json({ error: error.message }, 500);
+      return json({ requirements: data || [] });
+    }
+
+    if (path === 'application-requirements' && method === 'POST') {
+      if (profile?.role !== 'landlord') return json({ error: 'Only landlords can configure application requirements' }, 403);
+      const body = await request.json();
+      const documentType = String(body.document_type || '').trim();
+      if (!documentType) return json({ error: 'document_type is required' }, 400);
+      const tenancyId = body.tenancy_id || null;
+      if (tenancyId) {
+        const { data: tenancy, error: tenancyError } = await admin
+          .from('tenancies')
+          .select('id,landlord_id')
+          .eq('id', tenancyId)
+          .eq('landlord_id', user.id)
+          .maybeSingle();
+        if (tenancyError) return json({ error: tenancyError.message }, 500);
+        if (!tenancy) return json({ error: 'Tenancy not found or not authorized' }, 403);
+      }
+      const { data, error } = await admin.from('tenant_document_requirements').insert({
+        landlord_id: user.id,
+        tenancy_id: tenancyId,
+        document_type: documentType,
+        required: body.required !== false,
+        instructions: body.instructions ? String(body.instructions).trim() : null,
+      }).select().single();
+      if (error) return json({ error: error.message }, 400);
+      return json({ requirement: data }, 201);
+    }
+
+    const applicationRequirementMatch = path.match(/^application-requirements\/([^/]+)$/);
+    if (applicationRequirementMatch && method === 'DELETE') {
+      if (profile?.role !== 'landlord') return json({ error: 'Only landlords can remove application requirements' }, 403);
+      const { data: existing, error: existingError } = await admin
+        .from('tenant_document_requirements')
+        .select('id')
+        .eq('id', applicationRequirementMatch[1])
+        .eq('landlord_id', user.id)
+        .maybeSingle();
+      if (existingError) return json({ error: existingError.message }, 500);
+      if (!existing) return json({ error: 'Requirement not found or not authorized' }, 404);
+      const { error } = await admin.from('tenant_document_requirements').delete().eq('id', existing.id);
+      if (error) return json({ error: error.message }, 500);
+      return json({ success: true });
+    }
+
     if (path === 'applications' && method === 'POST') {
+      if (profile?.role !== 'tenant') return json({ error: 'Only tenants can submit applications' }, 403);
       const body = await request.json();
       const { property_id, applicant_email, applicant_name, rent_offer, move_in_date, message } = body;
       if (!property_id || !applicant_email) return json({ error: 'property_id and applicant_email required' }, 400);
+      const submittedDocuments = Array.isArray(body.submitted_documents) ? body.submitted_documents : [];
+      const { data: property } = await admin.from('properties').select('landlord_id').eq('id', property_id).maybeSingle();
+      if (!property) return json({ error: 'Property not found' }, 404);
+      const { data: requirementRows } = await admin
+        .from('tenant_document_requirements')
+        .select('tenancy_id,document_type,required,instructions')
+        .eq('landlord_id', property.landlord_id);
+      const requirements = (requirementRows || []).filter((requirement) =>
+        requirement.tenancy_id == null || requirement.tenancy_id === body.tenancy_id
+      );
+      const missing = (requirements || [])
+        .filter((requirement) => requirement.required)
+        .filter((requirement) => !submittedDocuments.some((document) => normalizeEmail(document.document_type || '') === normalizeEmail(requirement.document_type)));
+      if (missing.length) {
+        return json({ error: 'Required application documents are missing', missing: missing.map((item) => item.document_type) }, 400);
+      }
       const { data, error } = await admin.from('applications').insert({
         property_id,
         applicant_id: user.id,
@@ -2258,6 +2697,8 @@ async function handle(request, { params }) {
         rent_offer: rent_offer || null,
         move_in_date: move_in_date || null,
         message: message || null,
+        document_requirements: requirements || [],
+        submitted_documents: submittedDocuments,
       }).select().single();
       if (error) return json({ error: error.message }, 400);
       return json({ application: data }, 201);
@@ -2275,10 +2716,28 @@ async function handle(request, { params }) {
       const isApplicant = existing.applicant_id === user.id;
       if (!isLandlord && !isApplicant) return json({ error: 'Not authorized' }, 403);
       const changes = {};
-      if (body.status && isLandlord) changes.status = body.status;
+      if (body.status && isLandlord) {
+        if (!['submitted', 'reviewing', 'approved', 'declined'].includes(body.status)) {
+          return json({ error: 'Invalid application status' }, 400);
+        }
+        if (body.status === 'declined' && !String(body.rejection_reason || '').trim()) {
+          return json({ error: 'A rejection reason is required' }, 400);
+        }
+        changes.status = body.status;
+        if (body.rejection_reason !== undefined) changes.rejection_reason = String(body.rejection_reason).trim();
+      }
       if (body.message && isApplicant) changes.message = body.message;
       const { data, error } = await admin.from('applications').update(changes).eq('id', applicationId).select().single();
       if (error) return json({ error: error.message }, 400);
+      if (isLandlord && body.status) {
+        await createNotification(admin, {
+          userId: existing.applicant_id,
+          type: 'application_status_updated',
+          message: `Your application status was updated to ${body.status}.`,
+          eventKey: `application_status:${applicationId}:${body.status}`,
+          data: { application_id: applicationId, property_id: existing.property_id },
+        });
+      }
       return json({ application: data });
     }
 
@@ -2293,7 +2752,11 @@ async function handle(request, { params }) {
         authorized = !!tenancy;
       } else {
         const { data: occupant } = await admin.from('tenancy_occupants').select('id').eq('tenancy_id', tenancyId).eq('user_id', user.id).maybeSingle();
-        authorized = !!occupant;
+        if (!occupant) authorized = false;
+        else {
+          const { data: tenancy } = await admin.from('tenancies').select('status,end_date').eq('id', tenancyId).maybeSingle();
+          authorized = tenancyIsActive(tenancy);
+        }
       }
       if (!authorized) return json({ error: 'Not authorized for this tenancy' }, 403);
       const query = admin
@@ -2309,15 +2772,49 @@ async function handle(request, { params }) {
         .eq('tenancy_id', tenancyId)
         .eq('recipient_id', user.id)
         .is('read_at', null);
-      return json({ messages: data });
+      return json({
+        messages: (data || []).map((message) => ({
+          ...message,
+          sender_name: message.sender?.name || message.sender?.email || null,
+          recipient_name: message.recipient?.name || message.recipient?.email || null,
+        })),
+      });
     }
 
     const messageMatch = path.match(/^messages\/([^/]+)$/);
     if (messageMatch && method === 'PATCH') {
       const messageId = messageMatch[1];
       const body = await request.json();
-      const { data: existing } = await admin.from('messages').select('id, recipient_id').eq('id', messageId).maybeSingle();
+      const { data: existing, error: existingError } = await admin.from('messages').select('id, recipient_id, tenancy_id').eq('id', messageId).maybeSingle();
+      if (existingError) return json({ error: existingError.message }, 500);
       if (!existing || existing.recipient_id !== user.id) return json({ error: 'Not authorized to update this message' }, 403);
+      if (profile?.role === 'tenant') {
+        const { data: tenancy, error: tenancyError } = await admin
+          .from('tenancies')
+          .select('status,end_date')
+          .eq('id', existing.tenancy_id)
+          .maybeSingle();
+        if (tenancyError) return json({ error: tenancyError.message }, 500);
+        const { data: occupant, error: occupantError } = await admin
+          .from('tenancy_occupants')
+          .select('id')
+          .eq('tenancy_id', existing.tenancy_id)
+          .eq('user_id', user.id)
+          .maybeSingle();
+        if (occupantError) return json({ error: occupantError.message }, 500);
+        if (!occupant || !tenancyIsActive(tenancy)) return json({ error: 'This tenancy is no longer active' }, 403);
+      } else if (profile?.role === 'landlord') {
+        const { data: tenancy, error: tenancyError } = await admin
+          .from('tenancies')
+          .select('id')
+          .eq('id', existing.tenancy_id)
+          .eq('landlord_id', user.id)
+          .maybeSingle();
+        if (tenancyError) return json({ error: tenancyError.message }, 500);
+        if (!tenancy) return json({ error: 'Not authorized for this tenancy' }, 403);
+      } else {
+        return json({ error: 'Not authorized to update this message' }, 403);
+      }
       const updates = body.read === true
         ? { read_at: new Date().toISOString(), updated_at: new Date().toISOString() }
         : body.read === false
@@ -2334,7 +2831,7 @@ async function handle(request, { params }) {
       if (!tenancy_id || !content) return json({ error: 'tenancy_id and content required' }, 400);
       const { data: tenancy } = await admin
         .from('tenancies')
-        .select('id, property_id, landlord_id, tenant_id')
+        .select('id, property_id, landlord_id, tenant_id, status, end_date')
         .eq('id', tenancy_id)
         .maybeSingle();
       if (!tenancy) return json({ error: 'Tenancy not found' }, 404);
@@ -2343,7 +2840,7 @@ async function handle(request, { params }) {
         authorizedRecipient = tenancy.landlord_id === user.id;
       } else {
         const { data: occupant } = await admin.from('tenancy_occupants').select('id').eq('tenancy_id', tenancy_id).eq('user_id', user.id).maybeSingle();
-        authorizedRecipient = !!occupant;
+        authorizedRecipient = !!occupant && tenancyIsActive(tenancy);
       }
       if (!authorizedRecipient) return json({ error: 'Not authorized for this tenancy' }, 403);
 
@@ -2368,9 +2865,22 @@ async function handle(request, { params }) {
         attachment_urls: Array.isArray(attachment_urls) ? attachment_urls : [],
         maintenance_request_id,
         inspection_id,
-      }).select().single();
+      }).select('*, sender:sender_id(id, name, email), recipient:recipient_id(id, name, email)').single();
       if (error) return json({ error: error.message }, 400);
-      return json({ message: data }, 201);
+      await createNotification(admin, {
+        userId: resolvedRecipient,
+        type: 'message_received',
+        message: `${profile?.name || user.email} sent you a message.`,
+        eventKey: `message_received:${data.id}`,
+        data: { message_id: data.id, tenancy_id, sender_id: user.id },
+      });
+      return json({
+        message: {
+          ...data,
+          sender_name: data.sender?.name || data.sender?.email || null,
+          recipient_name: data.recipient?.name || data.recipient?.email || null,
+        },
+      }, 201);
     }
 
     // ===== PAYMENTS =====
@@ -2379,7 +2889,19 @@ async function handle(request, { params }) {
       if (profile?.role === 'landlord') {
         query = query.eq('landlord_id', user.id);
       } else {
-        query = query.eq('payer_id', user.id);
+        const { data: occupancy } = await admin
+          .from('tenancy_occupants')
+          .select('tenancy_id')
+          .eq('user_id', user.id);
+        const tenancyIds = [...new Set((occupancy || []).map((item) => item.tenancy_id).filter(Boolean))];
+        if (!tenancyIds.length) return json({ payments: [] });
+        const { data: activeTenancies } = await admin
+          .from('tenancies')
+          .select('id,status,end_date')
+          .in('id', tenancyIds);
+        const activeTenancyIds = (activeTenancies || []).filter(tenancyIsActive).map((tenancy) => tenancy.id);
+        if (!activeTenancyIds.length) return json({ payments: [] });
+        query = query.eq('payer_id', user.id).in('tenancy_id', activeTenancyIds);
       }
       const { data, error } = await query;
       if (error) return json({ error: error.message }, 500);
@@ -2387,23 +2909,58 @@ async function handle(request, { params }) {
     }
 
     if (path === 'payments' && method === 'POST') {
+      if (profile?.role !== 'tenant') return json({ error: 'Only tenants can submit payment evidence' }, 403);
       const body = await request.json();
-      const { tenancy_id, landlord_id, amount, payment_date, reference, proof_text } = body;
+      const { tenancy_id, landlord_id, amount, payment_date, reference, proof_text, proof_path, rent_period, idempotency_key } = body;
       if (!tenancy_id || !amount) return json({ error: 'tenancy_id and amount required' }, 400);
-      const { data: linkedTenancy } = await admin.from('tenancies').select('id, landlord_id, tenant_id').eq('id', tenancy_id).maybeSingle();
+      const numericAmount = Number(amount);
+      if (!Number.isFinite(numericAmount) || numericAmount <= 0) return json({ error: 'Payment amount must be greater than zero' }, 400);
+      const { data: linkedTenancy } = await admin
+        .from('tenancies')
+        .select('id, landlord_id, tenant_id, status, end_date')
+        .eq('id', tenancy_id)
+        .maybeSingle();
       if (!linkedTenancy) return json({ error: 'Tenancy not found' }, 404);
+      if (!tenancyIsActive(linkedTenancy)) return json({ error: 'Payments cannot be submitted for an inactive tenancy' }, 403);
       const { data: occupied } = await admin.from('tenancy_occupants').select('id').eq('tenancy_id', tenancy_id).eq('user_id', user.id).maybeSingle();
       if (linkedTenancy.tenant_id !== user.id && !occupied) return json({ error: 'Not authorized for this tenancy' }, 403);
       if (landlord_id && landlord_id !== linkedTenancy.landlord_id) return json({ error: 'Invalid landlord for this tenancy' }, 400);
+      let validatedProofPath = null;
+      if (proof_path) {
+        try {
+          [validatedProofPath] = validateOwnedStorageReferences(user.id, 'property-evidence', [proof_path]);
+        } catch (error) {
+          return json({ error: error.message }, 400);
+        }
+      }
+      if (idempotency_key) {
+        const { data: duplicate } = await admin
+          .from('payments')
+          .select('*')
+          .eq('payer_id', user.id)
+          .eq('idempotency_key', idempotency_key)
+          .maybeSingle();
+        if (duplicate) return json({ payment: duplicate, duplicate: true });
+      }
+      let normalizedRentPeriod = null;
+      if (rent_period) {
+        const rentPeriodDate = new Date(`${String(rent_period).slice(0, 7)}-01T00:00:00`);
+        if (!Number.isNaN(rentPeriodDate.getTime())) {
+          normalizedRentPeriod = rentPeriodDate.toISOString().slice(0, 10);
+        }
+      }
       const extracted = await extractPaymentProof(proof_text || '');
       const { data, error } = await admin.from('payments').insert({
         tenancy_id,
         payer_id: user.id,
         landlord_id: linkedTenancy.landlord_id,
-        amount,
+        amount: numericAmount,
         payment_date: payment_date || (extracted?.date || new Date().toISOString().slice(0, 10)),
         reference: reference || extracted?.reference || null,
         proof_text: proof_text || null,
+        proof_path: validatedProofPath,
+        rent_period: normalizedRentPeriod,
+        idempotency_key: idempotency_key || null,
         status: 'pending',
       }).select().single();
       if (error) return json({ error: error.message }, 400);
@@ -2417,35 +2974,95 @@ async function handle(request, { params }) {
       const { data: payment } = await admin.from('payments').select('*').eq('id', paymentId).maybeSingle();
       if (!payment) return json({ error: 'Payment not found' }, 404);
       if (payment.landlord_id !== user.id && payment.payer_id !== user.id) return json({ error: 'Not authorized' }, 403);
+      if (profile?.role === 'tenant') {
+        const { data: tenancy, error: tenancyError } = await admin
+          .from('tenancies')
+          .select('status,end_date')
+          .eq('id', payment.tenancy_id)
+          .maybeSingle();
+        if (tenancyError) return json({ error: tenancyError.message }, 500);
+        if (!tenancyIsActive(tenancy)) return json({ error: 'This tenancy is no longer active' }, 403);
+        const { data: occupant, error: occupantError } = await admin
+          .from('tenancy_occupants')
+          .select('id')
+          .eq('tenancy_id', payment.tenancy_id)
+          .eq('user_id', user.id)
+          .maybeSingle();
+        if (occupantError) return json({ error: occupantError.message }, 500);
+        if (!occupant) return json({ error: 'Not authorized for this tenancy' }, 403);
+      }
+      if (profile?.role === 'landlord' && tenancy_id) {
+        const { data: tenancy, error: tenancyError } = await admin
+          .from('tenancies')
+          .select('id, landlord_id, property_id, building_id')
+          .eq('id', tenancy_id)
+          .maybeSingle();
+        if (tenancyError) return json({ error: tenancyError.message }, 500);
+        if (!tenancy || tenancy.landlord_id !== user.id) {
+          return json({ error: 'Tenancy not found or not authorized' }, 403);
+        }
+        if (property_id && tenancy.property_id !== property_id) {
+          if (!tenancy.building_id) return json({ error: 'Document property does not match the tenancy' }, 400);
+          const { data: property, error: propertyError } = await admin
+            .from('properties')
+            .select('id, building_id')
+            .eq('id', property_id)
+            .maybeSingle();
+          if (propertyError) return json({ error: propertyError.message }, 500);
+          if (!property || property.building_id !== tenancy.building_id) {
+            return json({ error: 'Document property does not match the tenancy building' }, 400);
+          }
+        }
+      }
       if (body.status === 'approved' && payment.landlord_id !== user.id) {
         return json({ error: 'Only the landlord can approve a payment' }, 403);
       }
-      if (body.status === 'approved' && payment.status === 'approved') {
-        return json({ payment });
+      if (body.status === 'rejected' && payment.landlord_id !== user.id) {
+        return json({ error: 'Only the landlord can reject a payment' }, 403);
       }
-      if (body.status === 'approved' && payment.status !== 'pending') {
-        return json({ error: 'Only pending payments can be approved' }, 409);
+      if (body.status === 'rejected' && !String(body.rejection_reason || '').trim()) {
+        return json({ error: 'A rejection reason is required' }, 400);
       }
-      const updates = {};
-      if (body.status && ['pending', 'approved', 'rejected', 'cancelled'].includes(body.status)) {
-        if (body.status !== 'approved' && body.status !== 'rejected' && payment.payer_id !== user.id) {
-          return json({ error: 'Not authorized to change this payment' }, 403);
+      if (body.status === 'cancelled' && payment.payer_id !== user.id) {
+        return json({ error: 'Only the payer can cancel a payment' }, 403);
+      }
+      if (body.status === 'pending') return json({ error: 'Payments cannot be reset to pending' }, 400);
+      if (body.status && !['approved', 'rejected', 'cancelled'].includes(body.status)) {
+        return json({ error: 'Invalid payment status' }, 400);
+      }
+      if (body.status
+        && payment.status !== 'pending'
+        && !(body.status === 'approved' && payment.status === 'approved')) {
+        return json({ error: 'Only pending payments can be reviewed or cancelled' }, 409);
+      }
+      let updated = payment;
+      if (body.status && payment.status === 'pending') {
+        const updates = { status: body.status };
+        if (body.status === 'rejected') updates.rejection_reason = String(body.rejection_reason).trim();
+        if (body.status === 'approved' && payment.landlord_id === user.id) {
+          updates.approved_at = new Date().toISOString();
+          updates.approved_by = user.id;
         }
-        updates.status = body.status;
-      }
-      if (body.status === 'approved' && payment.landlord_id === user.id) {
-        updates.approved_at = new Date().toISOString();
-        updates.approved_by = user.id;
-      }
-      let updateQuery = admin.from('payments').update(updates).eq('id', paymentId);
-      if (body.status === 'approved') updateQuery = updateQuery.eq('status', 'pending');
-      const { data: updated, error } = await updateQuery.select().maybeSingle();
-      if (error) return json({ error: error.message }, 400);
-      if (!updated) {
-        const { data: latest, error: latestError } = await admin.from('payments').select('*').eq('id', paymentId).maybeSingle();
-        if (latestError) return json({ error: latestError.message }, 500);
-        if (body.status === 'approved' && latest?.status === 'approved') return json({ payment: latest });
-        return json({ error: 'Payment status changed. Refresh and try again.' }, 409);
+        const { data: transitioned, error } = await admin
+          .from('payments')
+          .update(updates)
+          .eq('id', paymentId)
+          .eq('status', 'pending')
+          .select()
+          .maybeSingle();
+        if (error) return json({ error: error.message }, 400);
+        if (!transitioned) {
+          const { data: latest, error: latestError } = await admin.from('payments').select('*').eq('id', paymentId).maybeSingle();
+          if (latestError) return json({ error: latestError.message }, 500);
+          if (body.status !== 'approved' || latest?.status !== 'approved') {
+            return json({ error: 'Payment status changed. Refresh and try again.' }, 409);
+          }
+          updated = latest;
+        } else {
+          updated = transitioned;
+        }
+      } else if (body.status && !(body.status === 'approved' && payment.status === 'approved')) {
+        return json({ error: 'Only pending payments can be reviewed or cancelled' }, 409);
       }
       if (payment.payer_id) {
         await createNotification(admin, {
@@ -2459,21 +3076,35 @@ async function handle(request, { params }) {
       if (body.status === 'approved' && payment.tenancy_id) {
         const { data: tenantProfile } = await admin.from('profiles').select('*').eq('id', payment.payer_id).maybeSingle();
         const { data: landlordProfile } = await admin.from('profiles').select('*').eq('id', payment.landlord_id).maybeSingle();
-        const receiptRecord = {
-          payment_id: payment.id,
-          tenancy_id: payment.tenancy_id,
-          issuer_id: user.id,
-          recipient_id: payment.payer_id,
-          amount: payment.amount,
-          date: payment.payment_date || new Date().toISOString().slice(0, 10),
-          metadata: {
-            reference: payment.reference,
-          },
-        };
-        const { data: receipt, error: receiptError } = await admin.from('receipts').insert(receiptRecord).select().single();
-        if (!receiptError && receipt) {
+        let { data: receipt, error: receiptError } = await admin
+          .from('receipts')
+          .select('*')
+          .eq('payment_id', payment.id)
+          .maybeSingle();
+        if (receiptError) return json({ error: receiptError.message }, 500);
+        if (!receipt) {
+          const receiptRecord = {
+            payment_id: payment.id,
+            tenancy_id: payment.tenancy_id,
+            issuer_id: payment.landlord_id,
+            recipient_id: payment.payer_id,
+            amount: payment.amount,
+            date: payment.payment_date || new Date().toISOString().slice(0, 10),
+            metadata: { reference: payment.reference },
+          };
+          const inserted = await admin.from('receipts').insert(receiptRecord).select().single();
+          receipt = inserted.data;
+          receiptError = inserted.error;
+          if (receiptError?.code === '23505') {
+            const existing = await admin.from('receipts').select('*').eq('payment_id', payment.id).maybeSingle();
+            receipt = existing.data;
+            receiptError = existing.error;
+          }
+        }
+        if (receiptError) return json({ error: receiptError.message }, 500);
+        if (receipt && !receipt.file_path) {
           const pdfBuffer = await createPdfReceiptBuffer({ receipt, payment, landlord: landlordProfile, tenant: tenantProfile });
-          const filePath = `receipts/${receipt.id}-${Date.now()}.pdf`;
+          const filePath = `receipts/${receipt.id}.pdf`;
           const { error: uploadError } = await admin.storage.from('receipts').upload(filePath, pdfBuffer, {
             contentType: 'application/pdf',
             upsert: true,
@@ -2498,14 +3129,18 @@ async function handle(request, { params }) {
       if (error) return json({ error: error.message }, 500);
       const receipts = await Promise.all((data || []).map(async (receipt) => {
         if (!receipt.file_path) return receipt;
-        const { data: signed, error: signedError } = await admin.storage
-          .from('receipts')
-          .createSignedUrl(receipt.file_path, 60 * 15);
-        if (signedError || !signed?.signedUrl) {
-          console.error('Failed to sign receipt file', { receiptId: receipt.id, error: signedError?.message });
-          throw new Error(`Receipt file unavailable: ${receipt.id}`);
+        const { bucket, objectPath } = parseSupabaseStorageReference('receipts', receipt.file_path);
+        const segments = objectPath.split('/');
+        const filename = segments[1] || '';
+        if (bucket !== 'receipts'
+          || segments.length !== 2
+          || !(filename.startsWith(`${receipt.id}-`) || filename === `${receipt.id}.pdf`)) {
+          throw new Error(`Receipt file reference is invalid: ${receipt.id}`);
         }
-        return { ...receipt, pdf_url: signed.signedUrl };
+        return {
+          ...receipt,
+          pdf_url: await createAuthorizedStorageUrl(admin, 'receipts', objectPath, 60 * 15, 'receipts'),
+        };
       }));
       return json({ receipts });
     }
@@ -2562,17 +3197,23 @@ async function handle(request, { params }) {
         const { data: occupancy } = await admin.from('tenancy_occupants').select('tenancy_id').eq('user_id', user.id);
         const tenancyIds = [...new Set((occupancy?.map((item) => item.tenancy_id) || []).filter(Boolean))];
         if (tenancyIds.length === 0) return json({ documents: [] });
+        const { data: activeTenancies } = await admin
+          .from('tenancies')
+          .select('id,status,end_date')
+          .in('id', tenancyIds);
+        const activeTenancyIds = (activeTenancies || []).filter(tenancyIsActive).map((tenancy) => tenancy.id);
+        if (!activeTenancyIds.length) return json({ documents: [] });
         query = query
           .in('property_id', propertyIds)
           .eq('shared_with_tenant', true)
-          .or(`tenancy_id.is.null,tenancy_id.in.(${tenancyIds.join(',')})`);
+          .or(`tenancy_id.is.null,tenancy_id.in.(${activeTenancyIds.join(',')})`);
       }
       const { data, error } = await query;
       if (error) return json({ error: error.message }, 500);
       const documents = await Promise.all((data || []).map(async (document) => ({
         ...document,
         file_url: document.file_path || document.file_url
-          ? await createAuthorizedStorageUrl(admin, 'documents', document.file_path || document.file_url, 900)
+          ? await createAuthorizedStorageUrl(admin, 'documents', document.file_path || document.file_url, 900, document.user_id || [])
           : null,
       })));
       return json({ documents });
@@ -2591,13 +3232,31 @@ async function handle(request, { params }) {
         }
       }
       const signedDocumentUrl = documentPath
-        ? await createAuthorizedStorageUrl(admin, 'documents', documentPath, 900)
+        ? await createAuthorizedStorageUrl(admin, 'documents', documentPath, 900, user.id)
         : null;
       if (property_id) {
         const allowed = profile?.role === 'landlord'
           ? (await getUserPropertyIds(admin, user.id)).includes(property_id)
           : (await getTenantPropertyIds(admin, user.id)).includes(property_id);
         if (!allowed) return json({ error: 'Not authorized for this property' }, 403);
+      }
+      if (profile?.role === 'tenant') {
+        if (!tenancy_id) return json({ error: 'Tenant document submissions require an active tenancy_id' }, 400);
+        const { data: tenancy } = await admin
+          .from('tenancies')
+          .select('id, property_id, status, end_date')
+          .eq('id', tenancy_id)
+          .maybeSingle();
+        if (!tenancy || !tenancyIsActive(tenancy) || (property_id && tenancy.property_id !== property_id)) {
+          return json({ error: 'Not authorized for this active tenancy' }, 403);
+        }
+        const { data: occupant } = await admin
+          .from('tenancy_occupants')
+          .select('id')
+          .eq('tenancy_id', tenancy_id)
+          .eq('user_id', user.id)
+          .maybeSingle();
+        if (!occupant) return json({ error: 'Not authorized for this tenancy' }, 403);
       }
       const { data, error } = await admin.from('documents').insert({
         user_id: user.id,
@@ -2609,6 +3268,7 @@ async function handle(request, { params }) {
         file_path: documentPath,
         description: description || null,
         shared_with_tenant: profile?.role === 'landlord' ? !!shared_with_tenant : false,
+        review_status: profile?.role === 'tenant' ? 'pending_review' : 'approved',
         shared_at: profile?.role === 'landlord' && shared_with_tenant ? new Date().toISOString() : null,
         shared_by: profile?.role === 'landlord' && shared_with_tenant ? user.id : null,
       }).select().single();
@@ -2629,6 +3289,112 @@ async function handle(request, { params }) {
       return json({ metadata });
     }
 
+    const documentMatch = path.match(/^documents\/([^/]+)$/);
+    if (documentMatch && ['PATCH', 'DELETE'].includes(method)) {
+      const documentId = documentMatch[1];
+      const { data: existing, error: existingError } = await admin.from('documents').select('*').eq('id', documentId).maybeSingle();
+      if (existingError) return json({ error: existingError.message }, 500);
+      if (!existing) return json({ error: 'Document not found' }, 404);
+      const isLandlordOwner = profile?.role === 'landlord' && (
+        (await getUserPropertyIds(admin, user.id)).includes(existing.property_id)
+        || (existing.user_id === user.id)
+      );
+      const isTenantOwner = profile?.role === 'tenant' && existing.user_id === user.id;
+      if (!isLandlordOwner && !isTenantOwner) return json({ error: 'Not authorized for this document' }, 403);
+
+      if (method === 'DELETE') {
+        if (profile?.role === 'tenant' && existing.review_status === 'approved') {
+          return json({ error: 'Approved tenant documents must be replaced, not deleted' }, 409);
+        }
+        const { error: deleteError } = await admin.from('documents').delete().eq('id', documentId);
+        if (deleteError) return json({ error: deleteError.message }, 500);
+        return json({ success: true });
+      }
+
+      const body = await request.json();
+      if (profile?.role === 'landlord') {
+        const allowedStatuses = ['pending_review', 'approved', 'rejected', 'replacement_requested'];
+        if (body.review_status !== undefined && !allowedStatuses.includes(body.review_status)) {
+          return json({ error: 'Invalid document review status' }, 400);
+        }
+        if (body.review_status === 'rejected' && !String(body.review_comment || '').trim()) {
+          return json({ error: 'A review comment is required when rejecting a document' }, 400);
+        }
+        if (body.review_status === 'replacement_requested' && !String(body.review_comment || '').trim()) {
+          return json({ error: 'A replacement request comment is required' }, 400);
+        }
+        const updates = {};
+        if (body.review_status !== undefined) updates.review_status = body.review_status;
+        if (body.review_comment !== undefined) updates.review_comment = String(body.review_comment).trim();
+        if (body.shared_with_tenant !== undefined) {
+          updates.shared_with_tenant = !!body.shared_with_tenant && body.review_status !== 'rejected';
+          updates.shared_at = updates.shared_with_tenant ? new Date().toISOString() : null;
+          updates.shared_by = updates.shared_with_tenant ? user.id : null;
+        }
+        if (body.review_status !== undefined) {
+          updates.reviewed_by = user.id;
+          updates.reviewed_at = new Date().toISOString();
+          updates.replacement_requested_at = body.review_status === 'replacement_requested' ? new Date().toISOString() : null;
+        }
+        const { data, error } = await admin.from('documents').update(updates).eq('id', documentId).select().single();
+        if (error) return json({ error: error.message }, 500);
+        if (body.review_status !== undefined) {
+          const tenancyId = existing.tenancy_id;
+          if (tenancyId) {
+            const { data: occupants } = await admin
+              .from('tenancy_occupants')
+              .select('user_id')
+              .eq('tenancy_id', tenancyId)
+              .not('user_id', 'is', null);
+            for (const occupant of occupants || []) {
+              await createNotification(admin, {
+                userId: occupant.user_id,
+                type: 'document_review_updated',
+                message: `A document was updated to ${body.review_status}.${body.review_comment ? ` ${body.review_comment}` : ''}`,
+                eventKey: `document_review:${documentId}:${body.review_status}`,
+                data: { document_id: documentId, tenancy_id: tenancyId },
+              });
+            }
+          }
+        }
+        return json({ document: data });
+      }
+
+      if (body.file_path) {
+        let replacementPath;
+        try {
+          [replacementPath] = validateOwnedStorageReferences(user.id, 'documents', [body.file_path]);
+        } catch (error) {
+          return json({ error: error.message }, 400);
+        }
+        const currentVersion = Number(existing.version || 1);
+        const { error: versionError } = await admin.from('document_versions').insert({
+          document_id: documentId,
+          version_number: currentVersion,
+          file_path: existing.file_path || existing.file_url || null,
+          replaced_by: user.id,
+          replaced_at: new Date().toISOString(),
+        });
+        if (versionError) return json({ error: versionError.message }, 500);
+        const updates = {
+          file_path: replacementPath,
+          file_url: null,
+          review_status: 'pending_review',
+          review_comment: null,
+          reviewed_by: null,
+          reviewed_at: null,
+          replacement_requested_at: null,
+          shared_with_tenant: false,
+          shared_at: null,
+          shared_by: null,
+        };
+        const { data, error } = await admin.from('documents').update(updates).eq('id', documentId).select().single();
+        if (error) return json({ error: error.message }, 500);
+        return json({ document: data });
+      }
+      return json({ error: 'No document fields provided' }, 400);
+    }
+
     // ===== MAINTENANCE =====
     if (path === 'maintenance' && method === 'GET') {
       let query = admin.from('maintenance_requests').select('*').order('created_at', { ascending: false });
@@ -2639,32 +3405,98 @@ async function handle(request, { params }) {
       } else {
         const propertyIds = await getTenantPropertyIds(admin, user.id);
         if (propertyIds.length === 0) return json({ maintenance_requests: [] });
-        query = query.in('property_id', propertyIds).eq('created_by', user.id);
+        const { data: occupancy, error: occupancyError } = await admin
+          .from('tenancy_occupants')
+          .select('tenancy_id')
+          .eq('user_id', user.id);
+        if (occupancyError) return json({ error: occupancyError.message }, 500);
+        const tenancyIds = [...new Set((occupancy || []).map((item) => item.tenancy_id).filter(Boolean))];
+        if (!tenancyIds.length) return json({ maintenance_requests: [] });
+        const { data: linkedTenancies, error: tenancyError } = await admin
+          .from('tenancies')
+          .select('id,status,end_date')
+          .in('id', tenancyIds);
+        if (tenancyError) return json({ error: tenancyError.message }, 500);
+        const activeTenancyIds = (linkedTenancies || []).filter(tenancyIsActive).map((tenancy) => tenancy.id);
+        if (!activeTenancyIds.length) return json({ maintenance_requests: [] });
+        query = query.in('property_id', propertyIds).in('tenancy_id', activeTenancyIds).eq('created_by', user.id);
       }
       const { data, error } = await query;
       if (error) return json({ error: error.message }, 500);
+      const propertyIds = [...new Set((data || []).map((item) => item.property_id).filter(Boolean))];
+      const { data: propertyOwners, error: propertyOwnersError } = propertyIds.length
+        ? await admin.from('properties').select('id, landlord_id').in('id', propertyIds)
+        : { data: [], error: null };
+      if (propertyOwnersError) return json({ error: propertyOwnersError.message }, 500);
+      const landlordByProperty = new Map((propertyOwners || []).map((property) => [property.id, property.landlord_id]));
       const maintenanceRequests = await Promise.all((data || []).map(async (requestRecord) => ({
         ...requestRecord,
-        photo_urls: await signStorageReferences(admin, 'maintenance', requestRecord.photo_urls || []),
+        photo_urls: await signStorageReferences(admin, 'maintenance', requestRecord.photo_urls || [], 900, [
+          requestRecord.created_by,
+          landlordByProperty.get(requestRecord.property_id),
+        ].filter(Boolean)),
       })));
-      return json({ maintenance_requests: maintenanceRequests });
+      const maintenanceIds = maintenanceRequests.map((item) => item.id).filter(Boolean);
+      const { data: updateRows } = maintenanceIds.length
+        ? await admin.from('maintenance_updates').select('*').in('maintenance_request_id', maintenanceIds).order('created_at', { ascending: true })
+        : { data: [] };
+      const updatesByRequest = new Map();
+      for (const update of updateRows || []) {
+        const list = updatesByRequest.get(update.maintenance_request_id) || [];
+        list.push(update);
+        updatesByRequest.set(update.maintenance_request_id, list);
+      }
+      return json({
+        maintenance_requests: maintenanceRequests.map((item) => ({
+          ...item,
+          updates: updatesByRequest.get(item.id) || [],
+        })),
+      });
     }
 
     if (path === 'maintenance' && method === 'POST') {
       const body = await request.json();
       const { property_id, tenancy_id, title, description, photo_urls } = body;
       if (!property_id || !title) return json({ error: 'property_id and title required' }, 400);
-      const allowed = profile?.role === 'landlord'
-        ? (await getUserPropertyIds(admin, user.id)).includes(property_id)
-        : (await getTenantPropertyIds(admin, user.id)).includes(property_id);
-      if (!allowed) return json({ error: 'Not authorized for this property' }, 403);
+      if (profile?.role === 'landlord') {
+        if (!(await getUserPropertyIds(admin, user.id)).includes(property_id)) {
+          return json({ error: 'Not authorized for this property' }, 403);
+        }
+        if (tenancy_id) {
+          const { data: tenancy } = await admin
+            .from('tenancies')
+            .select('id, property_id, building_id, scope, landlord_id, status, end_date')
+            .eq('id', tenancy_id)
+            .maybeSingle();
+          if (!tenancy || !(await tenancyCoversProperty(admin, tenancy, property_id)) || tenancy.landlord_id !== user.id) {
+            return json({ error: 'Tenancy does not belong to this property or landlord' }, 403);
+          }
+        }
+      } else {
+        if (!tenancy_id) return json({ error: 'An active tenancy_id is required for tenant maintenance requests' }, 400);
+        const { data: tenancy } = await admin
+          .from('tenancies')
+          .select('id, property_id, building_id, scope, landlord_id, status, end_date')
+          .eq('id', tenancy_id)
+          .maybeSingle();
+        if (!tenancy || !tenancyIsActive(tenancy) || !(await tenancyCoversProperty(admin, tenancy, property_id))) {
+          return json({ error: 'An active tenancy for this property is required' }, 403);
+        }
+        const { data: occupant } = await admin
+          .from('tenancy_occupants')
+          .select('id')
+          .eq('tenancy_id', tenancy_id)
+          .eq('user_id', user.id)
+          .maybeSingle();
+        if (!occupant) return json({ error: 'Not authorized for this tenancy' }, 403);
+      }
       let photoPaths;
       try {
         photoPaths = validateOwnedStorageReferences(user.id, 'maintenance', photo_urls ?? []);
       } catch (error) {
         return json({ error: error.message }, 400);
       }
-      const signedPhotoUrls = await signStorageReferences(admin, 'maintenance', photoPaths);
+      const signedPhotoUrls = await signStorageReferences(admin, 'maintenance', photoPaths, 900, user.id);
       const { data, error } = await admin.from('maintenance_requests').insert({
         property_id,
         tenancy_id: tenancy_id || null,
@@ -2689,6 +3521,53 @@ async function handle(request, { params }) {
       }, 201);
     }
 
+    const maintenanceUpdateMatch = path.match(/^maintenance\/([^/]+)\/updates$/);
+    if (maintenanceUpdateMatch && method === 'POST') {
+      if (profile?.role !== 'landlord') return json({ error: 'Only landlords can add maintenance updates' }, 403);
+      const maintenanceId = maintenanceUpdateMatch[1];
+      const body = await request.json();
+      const message = String(body.message || '').trim();
+      if (!message) return json({ error: 'Update message required' }, 400);
+      const { data: existing, error: existingError } = await admin
+        .from('maintenance_requests')
+        .select('id, property_id, tenancy_id, status')
+        .eq('id', maintenanceId)
+        .maybeSingle();
+      if (existingError) return json({ error: existingError.message }, 500);
+      if (!existing) return json({ error: 'Maintenance request not found' }, 404);
+      const owned = (await getUserPropertyIds(admin, user.id)).includes(existing.property_id);
+      if (!owned) return json({ error: 'Not authorized' }, 403);
+      const nextStatus = body.status || existing.status;
+      const { data: update, error: updateError } = await admin.from('maintenance_updates').insert({
+        maintenance_request_id: maintenanceId,
+        author_id: user.id,
+        message,
+        status: nextStatus,
+      }).select().single();
+      if (updateError) return json({ error: updateError.message }, 500);
+      await admin.from('maintenance_requests').update({
+        status: nextStatus,
+        updated_at: new Date().toISOString(),
+      }).eq('id', maintenanceId);
+      if (existing.tenancy_id) {
+        const { data: occupants } = await admin
+          .from('tenancy_occupants')
+          .select('user_id')
+          .eq('tenancy_id', existing.tenancy_id)
+          .not('user_id', 'is', null);
+        for (const occupant of occupants || []) {
+          await createNotification(admin, {
+            userId: occupant.user_id,
+            type: 'maintenance_status_updated',
+            message: `Landlord maintenance update: ${message}`,
+            eventKey: `maintenance_update:${update.id}:${occupant.user_id}`,
+            data: { maintenance_id: maintenanceId, property_id: existing.property_id },
+          });
+        }
+      }
+      return json({ update }, 201);
+    }
+
     const maintenanceMatch = path.match(/^maintenance\/([^/]+)$/);
     if (maintenanceMatch && method === 'PATCH') {
       const maintenanceId = maintenanceMatch[1];
@@ -2699,8 +3578,33 @@ async function handle(request, { params }) {
       if (profile?.role === 'landlord') {
         const owned = (await getUserPropertyIds(admin, user.id)).includes(existing.property_id);
         if (!owned) return json({ error: 'Not authorized' }, 403);
-      } else if (existing.created_by !== user.id) {
-        return json({ error: 'Not authorized' }, 403);
+        if (body.photo_urls !== undefined) {
+          try {
+            body.photo_urls = validateOwnedStorageReferences(user.id, 'maintenance', body.photo_urls);
+          } catch (error) {
+            return json({ error: error.message }, 400);
+          }
+        }
+      } else {
+        if (existing.created_by !== user.id) return json({ error: 'Not authorized' }, 403);
+        const { data: tenancy, error: tenancyError } = await admin
+          .from('tenancies')
+          .select('status,end_date')
+          .eq('id', existing.tenancy_id)
+          .maybeSingle();
+        if (tenancyError) return json({ error: tenancyError.message }, 500);
+        if (!tenancyIsActive(tenancy)) return json({ error: 'This tenancy is no longer active' }, 403);
+        const { data: occupant, error: occupantError } = await admin
+          .from('tenancy_occupants')
+          .select('id')
+          .eq('tenancy_id', existing.tenancy_id)
+          .eq('user_id', user.id)
+          .maybeSingle();
+        if (occupantError) return json({ error: occupantError.message }, 500);
+        if (!occupant) return json({ error: 'Not authorized for this tenancy' }, 403);
+        if (body.status !== undefined || body.title !== undefined || body.description !== undefined || body.photo_urls !== undefined) {
+          return json({ error: 'Tenants cannot modify maintenance request fields or resolve requests' }, 403);
+        }
       }
       const updates = {
         status: body.status || existing.status,
@@ -2757,11 +3661,17 @@ async function handle(request, { params }) {
       if (occupantError) return json({ error: occupantError.message }, 500);
       const tenancyIds = [...new Set((occupants || []).map((occupant) => occupant.tenancy_id).filter(Boolean))];
       if (!tenancyIds.length) return json({ inventories: [] });
+      const { data: activeTenancies } = await admin
+        .from('tenancies')
+        .select('id,status,end_date')
+        .in('id', tenancyIds);
+      const activeTenancyIds = (activeTenancies || []).filter(tenancyIsActive).map((tenancy) => tenancy.id);
+      if (!activeTenancyIds.length) return json({ inventories: [] });
 
       const { data: shares, error: shareError } = await admin
         .from('inventory_shares')
         .select('id, inventory_id, tenancy_id, shared_at, receipt_acknowledged_at, receipt_acknowledged_version, tenant_position, tenant_position_at, tenant_position_version')
-        .in('tenancy_id', tenancyIds)
+        .in('tenancy_id', activeTenancyIds)
         .order('shared_at', { ascending: false });
       if (shareError) return json({ error: shareError.message }, 500);
       if (!shares?.length) return json({ inventories: [] });
@@ -2769,7 +3679,7 @@ async function handle(request, { params }) {
       const inventoryIds = [...new Set(shares.map((share) => share.inventory_id))];
       const { data: inventories, error: inventoryError } = await admin
         .from('inventories')
-        .select('id, property_id, tenancy_id, photos_json, ai_inventory_json, created_at')
+        .select('id, property_id, tenancy_id, created_by, photos_json, ai_inventory_json, created_at')
         .in('id', inventoryIds);
       if (inventoryError) return json({ error: inventoryError.message }, 500);
 
@@ -2803,7 +3713,7 @@ async function handle(request, { params }) {
         const inventory = inventoryById.get(share.inventory_id);
         if (!inventory) return null;
         const signedPhotos = await Promise.all((inventory.photos_json || [])
-          .map((path) => createAuthorizedStorageUrl(admin, 'property-evidence', path, 900)));
+          .map((path) => createAuthorizedStorageUrl(admin, 'property-evidence', path, 900, inventory.created_by || [])));
         return {
           ...inventory,
           photos: signedPhotos,
@@ -2838,7 +3748,13 @@ async function handle(request, { params }) {
           .eq('user_id', user.id);
         const tenancyIds = [...new Set((occupant || []).map((row) => row.tenancy_id).filter(Boolean))];
         if (!tenancyIds.length) return json({ error: 'Not authorized' }, 403);
-        sharesQuery = sharesQuery.in('tenancy_id', tenancyIds);
+        const { data: activeTenancies } = await admin
+          .from('tenancies')
+          .select('id,status,end_date')
+          .in('id', tenancyIds);
+        const activeTenancyIds = (activeTenancies || []).filter(tenancyIsActive).map((tenancy) => tenancy.id);
+        if (!activeTenancyIds.length) return json({ error: 'No active tenancy is linked to this account' }, 403);
+        sharesQuery = sharesQuery.in('tenancy_id', activeTenancyIds);
       }
       const { data: shares, error: sharesError } = await sharesQuery;
       if (sharesError) return json({ error: sharesError.message }, 500);
@@ -2874,7 +3790,7 @@ async function handle(request, { params }) {
       if (commentsError) return json({ error: commentsError.message }, 500);
       if (auditError) return json({ error: auditError.message }, 500);
       const signedPhotos = await Promise.all((inventory.photos_json || [])
-        .map((photoPath) => createAuthorizedStorageUrl(admin, 'property-evidence', photoPath, 900)));
+        .map((photoPath) => createAuthorizedStorageUrl(admin, 'property-evidence', photoPath, 900, inventory.created_by || [])));
       return json({
         inventory: { ...inventory, photos: signedPhotos },
         shares,
@@ -2908,7 +3824,7 @@ async function handle(request, { params }) {
       if (!property || property.landlord_id !== user.id) return json({ error: 'Not authorized for this property' }, 403);
       const { data: tenancy, error: tenancyError } = await admin
         .from('tenancies')
-        .select('id, property_id, building_id, landlord_id, status')
+        .select('id, property_id, building_id, landlord_id, status, end_date')
         .eq('id', body.tenancy_id)
         .maybeSingle();
       if (tenancyError) return json({ error: tenancyError.message }, 500);
@@ -2916,7 +3832,7 @@ async function handle(request, { params }) {
         tenancy.property_id === property.id
         || (property.building_id && tenancy.building_id === property.building_id)
       ) && (!inventory.tenancy_id || inventory.tenancy_id === tenancy.id);
-      if (!tenancyMatchesProperty || tenancy.status !== 'active') {
+      if (!tenancyMatchesProperty || !tenancyIsActive(tenancy)) {
         return json({ error: 'Choose an active tenancy for this property or its building' }, 403);
       }
       const { data: occupants, error: occupantsError } = await admin
@@ -2952,6 +3868,20 @@ async function handle(request, { params }) {
         event_data: { share_id: share.id },
       });
       if (auditError) return json({ error: auditError.message }, 500);
+      const { data: notifiedOccupants } = await admin
+        .from('tenancy_occupants')
+        .select('user_id')
+        .eq('tenancy_id', tenancy.id)
+        .not('user_id', 'is', null);
+      for (const occupant of notifiedOccupants || []) {
+        await createNotification(admin, {
+          userId: occupant.user_id,
+          type: 'inventory_shared',
+          message: 'A reviewed inventory has been shared with your tenancy.',
+          eventKey: `inventory_shared:${share.id}:${occupant.user_id}`,
+          data: { inventory_id: inventory.id, tenancy_id: tenancy.id, share_id: share.id },
+        });
+      }
       return json({ share }, 201);
     }
 
@@ -2977,6 +3907,14 @@ async function handle(request, { params }) {
         .maybeSingle();
       if (occupantError) return json({ error: occupantError.message }, 500);
       if (!occupant) return json({ error: 'Not authorized for this inventory share' }, 403);
+      const { data: tenancy } = await admin
+        .from('tenancies')
+        .select('status,end_date')
+        .eq('id', shares.tenancy_id)
+        .maybeSingle();
+      if (!tenancyIsActive(tenancy)) {
+        return json({ error: 'This tenancy is no longer active' }, 403);
+      }
       const { data: inventory, error: inventoryError } = await admin
         .from('inventories')
         .select('ai_inventory_json')
@@ -3007,8 +3945,8 @@ async function handle(request, { params }) {
         }
       }
       const { data: comment, error: commentError } = await admin.from('inventory_comments').insert({
-        inventory_id: share.inventory_id,
-        tenancy_id: share.tenancy_id,
+        inventory_id: shares.inventory_id,
+        tenancy_id: shares.tenancy_id,
         author_id: user.id,
         finding_ref: body.finding_ref,
         inventory_version: inventoryVersion,
@@ -3018,8 +3956,8 @@ async function handle(request, { params }) {
       }).select().single();
       if (commentError) return json({ error: commentError.message }, 500);
       const { error: auditError } = await admin.from('inventory_audit_events').insert({
-        inventory_id: share.inventory_id,
-        tenancy_id: share.tenancy_id,
+        inventory_id: shares.inventory_id,
+        tenancy_id: shares.tenancy_id,
         actor_id: user.id,
         event_type: 'commented',
         event_data: { comment_id: comment.id, comment_type: commentType, finding_ref: comment.finding_ref },
@@ -3055,6 +3993,14 @@ async function handle(request, { params }) {
         .maybeSingle();
       if (occupantError) return json({ error: occupantError.message }, 500);
       if (!occupant) return json({ error: 'Not authorized for this inventory share' }, 403);
+      const { data: activeTenancy } = await admin
+        .from('tenancies')
+        .select('status,end_date')
+        .eq('id', shares.tenancy_id)
+        .maybeSingle();
+      if (!tenancyIsActive(activeTenancy)) {
+        return json({ error: 'This tenancy is no longer active' }, 403);
+      }
       const share = shares;
       const timestamp = new Date().toISOString();
       const { data: inventory, error: inventoryError } = await admin
@@ -3134,11 +4080,9 @@ async function handle(request, { params }) {
         return json({ error: 'Photo paths must belong to your account' }, 403);
       }
       const signedPhotoResults = await Promise.all(
-        photo_paths.map((path) => admin.storage.from('property-evidence').createSignedUrl(path, 300))
+        photo_paths.map((path) => createAuthorizedStorageUrl(admin, 'property-evidence', path, 300, user.id))
       );
-      const signingError = signedPhotoResults.find((result) => result.error)?.error;
-      if (signingError) return json({ error: `Unable to access uploaded evidence: ${signingError.message}` }, 400);
-      const photoUrls = signedPhotoResults.map((result) => result.data.signedUrl);
+      const photoUrls = signedPhotoResults;
       await ensureAiRunAllowed(admin, user, profile);
       const ai = {
         ...(await aiInventoryFromPhotos(photoUrls)),
@@ -3239,11 +4183,12 @@ async function handle(request, { params }) {
       const file = form.get('file');
       const tenancy_id = form.get('tenancy_id');
       if (!file || !tenancy_id) return json({ error: 'file and tenancy_id required' }, 400);
-      const { data: tenancyAccess } = await admin.from('tenancies').select('id, property_id, landlord_id').eq('id', tenancy_id).maybeSingle();
+      const { data: tenancyAccess } = await admin.from('tenancies').select('id, property_id, landlord_id, status, end_date').eq('id', tenancy_id).maybeSingle();
       if (!tenancyAccess) return json({ error: 'Tenancy not found' }, 404);
       if (profile?.role === 'landlord') {
         if (tenancyAccess.landlord_id !== user.id) return json({ error: 'Not authorized for this tenancy' }, 403);
       } else {
+        if (!tenancyIsActive(tenancyAccess)) return json({ error: 'This tenancy is no longer active' }, 403);
         const { data: occupant } = await admin.from('tenancy_occupants').select('id').eq('tenancy_id', tenancy_id).eq('user_id', user.id).maybeSingle();
         if (!occupant) return json({ error: 'Not authorized for this tenancy' }, 403);
       }
@@ -3292,7 +4237,7 @@ async function handle(request, { params }) {
       return json({
         contract: {
           ...data,
-          file_url: await createAuthorizedStorageUrl(admin, 'contracts', filePath, 900),
+          file_url: await createAuthorizedStorageUrl(admin, 'contracts', filePath, 900, user.id),
         },
         ai,
       });
@@ -3305,11 +4250,21 @@ async function handle(request, { params }) {
       if (!tenancy_id || !raw_text) {
         return json({ error: 'tenancy_id and raw_text are required' }, 400);
       }
-      const { data: tenancyAccess } = await admin.from('tenancies').select('id, landlord_id').eq('id', tenancy_id).maybeSingle();
+      if (file_path && file_url) return json({ error: 'Provide only one contract file reference' }, 400);
+      let verifiedFilePath = null;
+      if (file_path || file_url) {
+        try {
+          [verifiedFilePath] = validateOwnedStorageReferences(user.id, 'contracts', [file_path || file_url]);
+        } catch (error) {
+          return json({ error: error.message }, 400);
+        }
+      }
+      const { data: tenancyAccess } = await admin.from('tenancies').select('id, landlord_id, status, end_date').eq('id', tenancy_id).maybeSingle();
       if (!tenancyAccess) return json({ error: 'Tenancy not found' }, 404);
       if (profile?.role === 'landlord') {
         if (tenancyAccess.landlord_id !== user.id) return json({ error: 'Not authorized for this tenancy' }, 403);
       } else {
+        if (!tenancyIsActive(tenancyAccess)) return json({ error: 'This tenancy is no longer active' }, 403);
         const { data: occupant } = await admin.from('tenancy_occupants').select('id').eq('tenancy_id', tenancy_id).eq('user_id', user.id).maybeSingle();
         if (!occupant) return json({ error: 'Not authorized for this tenancy' }, 403);
       }
@@ -3321,8 +4276,8 @@ async function handle(request, { params }) {
         .insert({
           tenancy_id,
           raw_text: raw_text.slice(0, 50000),
-          file_path: file_path || null,
-          file_url: file_url || null,
+          file_path: verifiedFilePath,
+          file_url: null,
           ai_summary_json: ai,
         })
         .select()
@@ -3338,9 +4293,34 @@ async function handle(request, { params }) {
       const { data: tenancy, error: tenancyError } = await admin.from('tenancies').select('*').eq('id', tenancy_id).maybeSingle();
       if (tenancyError) return json({ error: tenancyError.message }, 500);
       if (!tenancy) return json({ error: 'Tenancy not found' }, 404);
-      if (![tenancy.landlord_id, tenancy.tenant_id].includes(user.id)) return json({ error: 'Not authorized' }, 403);
-      const { data: property, error: propertyError } = await admin.from('properties').select('*').eq('id', tenancy.property_id).maybeSingle();
-      if (propertyError) return json({ error: propertyError.message }, 500);
+      if (profile?.role === 'landlord') {
+        if (tenancy.landlord_id !== user.id) return json({ error: 'Not authorized' }, 403);
+      } else {
+        if (!tenancyIsActive(tenancy)) return json({ error: 'This tenancy is no longer active' }, 403);
+        const { data: occupant, error: occupantError } = await admin
+          .from('tenancy_occupants')
+          .select('id')
+          .eq('tenancy_id', tenancy_id)
+          .eq('user_id', user.id)
+          .maybeSingle();
+        if (occupantError) return json({ error: occupantError.message }, 500);
+        if (!occupant) return json({ error: 'Not authorized' }, 403);
+      }
+      let property = null;
+      if (tenancy.property_id) {
+        const { data: propertyRow, error: propertyError } = await admin.from('properties').select('*').eq('id', tenancy.property_id).maybeSingle();
+        if (propertyError) return json({ error: propertyError.message }, 500);
+        property = propertyRow;
+      } else if (tenancy.building_id) {
+        const { data: building, error: buildingError } = await admin.from('buildings').select('*').eq('id', tenancy.building_id).maybeSingle();
+        if (buildingError) return json({ error: buildingError.message }, 500);
+        property = building ? {
+          address_line1: building.address_line1,
+          city: building.city,
+          postcode: building.postcode,
+          country: building.country,
+        } : null;
+      }
       await ensureAiRunAllowed(admin, user, profile);
       const ai = await aiContractGenerate({ ...tenancy, property }, extra_details || '');
       await chargeAiRun(admin, user, profile);
@@ -3351,6 +4331,324 @@ async function handle(request, { params }) {
       }).select().single();
       if (contractError) return json({ error: contractError.message }, 400);
       return json({ contract: contractData, ai });
+    }
+
+    if (path === 'contracts' && method === 'GET') {
+      let query = admin.from('contracts').select('*').order('created_at', { ascending: false });
+      if (profile?.role === 'landlord') {
+        const tenancyIds = [];
+        const { data: tenancies, error: tenancyError } = await admin
+          .from('tenancies')
+          .select('id')
+          .eq('landlord_id', user.id);
+        if (tenancyError) return json({ error: tenancyError.message }, 500);
+        for (const tenancy of tenancies || []) tenancyIds.push(tenancy.id);
+        if (!tenancyIds.length) return json({ contracts: [] });
+        query = query.in('tenancy_id', tenancyIds);
+      } else {
+        const { data: occupancy, error: occupancyError } = await admin
+          .from('tenancy_occupants')
+          .select('tenancy_id')
+          .eq('user_id', user.id);
+        if (occupancyError) return json({ error: occupancyError.message }, 500);
+        const tenancyIds = [...new Set((occupancy || []).map((item) => item.tenancy_id).filter(Boolean))];
+        if (!tenancyIds.length) return json({ contracts: [] });
+        const { data: tenancies } = await admin
+          .from('tenancies')
+          .select('id,status,end_date')
+          .in('id', tenancyIds);
+        const activeIds = (tenancies || []).filter(tenancyIsActive).map((tenancy) => tenancy.id);
+        if (!activeIds.length) return json({ contracts: [] });
+        query = query.in('tenancy_id', activeIds);
+      }
+      const { data, error } = await query;
+      if (error) return json({ error: error.message }, 500);
+      const contracts = await Promise.all((data || []).map(async (contract) => {
+        if (!contract.signed_file_path) return contract;
+        const { data: tenancy } = await admin
+          .from('tenancies')
+          .select('landlord_id, tenant_id')
+          .eq('id', contract.tenancy_id)
+          .maybeSingle();
+        const allowedOwners = [tenancy?.landlord_id, tenancy?.tenant_id].filter(Boolean);
+        return {
+          ...contract,
+          signed_file_url: await createAuthorizedStorageUrl(
+            admin,
+            'contracts',
+            contract.signed_file_path,
+            900,
+            allowedOwners,
+          ),
+        };
+      }));
+      return json({ contracts });
+    }
+
+    const contractMatch = path.match(/^contracts\/([^/]+)$/);
+    if (contractMatch && method === 'PATCH') {
+      const contractId = contractMatch[1];
+      const body = await request.json();
+      const { data: contract, error: contractError } = await admin
+        .from('contracts')
+        .select('*')
+        .eq('id', contractId)
+        .maybeSingle();
+      if (contractError) return json({ error: contractError.message }, 500);
+      if (!contract) return json({ error: 'Agreement not found' }, 404);
+      const { data: tenancy, error: tenancyError } = await admin
+        .from('tenancies')
+        .select('id, landlord_id, status, end_date')
+        .eq('id', contract.tenancy_id)
+        .maybeSingle();
+      if (tenancyError) return json({ error: tenancyError.message }, 500);
+      if (!tenancy) return json({ error: 'Tenancy not found' }, 404);
+
+      if (profile?.role === 'landlord') {
+        if (tenancy.landlord_id !== user.id) return json({ error: 'Not authorized for this agreement' }, 403);
+      } else {
+        if (!tenancyIsActive(tenancy)) return json({ error: 'This tenancy is no longer active' }, 403);
+        const { data: occupant, error: occupantError } = await admin
+          .from('tenancy_occupants')
+          .select('id')
+          .eq('tenancy_id', tenancy.id)
+          .eq('user_id', user.id)
+          .maybeSingle();
+        if (occupantError) return json({ error: occupantError.message }, 500);
+        if (!occupant) return json({ error: 'Not authorized for this agreement' }, 403);
+      }
+
+      if (body.draft_text !== undefined && profile?.role === 'landlord') {
+        if (!['draft', 'landlord_review'].includes(contract.status)) {
+          return json({ error: 'Issued agreements cannot be edited. Supersede the version instead.' }, 409);
+        }
+        const nextVersion = Number(contract.version || 1) + 1;
+        await admin.from('contract_versions').insert({
+          contract_id: contract.id,
+          version: contract.version || 1,
+          draft_text: contract.draft_text || contract.raw_text,
+          raw_text: contract.raw_text,
+          ai_summary_json: contract.ai_summary_json,
+          file_path: contract.file_path,
+          changed_by: user.id,
+          change_reason: body.change_reason || 'Landlord draft revision',
+        });
+        const draftText = String(body.draft_text || '').trim();
+        if (!draftText) return json({ error: 'Agreement text cannot be empty' }, 400);
+        const { data: updated, error: updateError } = await admin
+          .from('contracts')
+          .update({
+            draft_text: draftText,
+            raw_text: draftText,
+            version: nextVersion,
+            status: body.status || 'landlord_review',
+            updated_at: new Date().toISOString(),
+          })
+          .eq('id', contractId)
+          .select()
+          .single();
+        if (updateError) return json({ error: updateError.message }, 500);
+        await admin.from('contract_audit_events').insert({
+          contract_id: contractId,
+          actor_id: user.id,
+          event_type: 'draft_edited',
+          event_data: { version: nextVersion, status: updated.status },
+          ip_address: request.headers.get('x-forwarded-for') || null,
+          user_agent: request.headers.get('user-agent') || null,
+        });
+        return json({ contract: updated });
+      }
+
+      if (body.action === 'supersede' && profile?.role === 'landlord') {
+        if (['draft', 'landlord_review', 'cancelled', 'superseded'].includes(contract.status)) {
+          return json({ error: 'This agreement cannot be superseded from its current status' }, 409);
+        }
+        const now = new Date().toISOString();
+        const { data: superseded, error: supersedeError } = await admin
+          .from('contracts')
+          .update({ status: 'superseded', updated_at: now })
+          .eq('id', contractId)
+          .select()
+          .single();
+        if (supersedeError) return json({ error: supersedeError.message }, 500);
+        await admin.from('contract_audit_events').insert({
+          contract_id: contractId,
+          actor_id: user.id,
+          event_type: 'superseded',
+          event_data: { from_status: contract.status, version: superseded.version },
+        });
+        return json({ contract: superseded });
+      }
+
+      if (body.action === 'cancel' && profile?.role === 'landlord') {
+        if (['countersigned', 'cancelled', 'superseded'].includes(contract.status)) {
+          return json({ error: 'This agreement cannot be cancelled from its current status' }, 409);
+        }
+        const now = new Date().toISOString();
+        const { data: cancelled, error: cancelError } = await admin
+          .from('contracts')
+          .update({ status: 'cancelled', updated_at: now })
+          .eq('id', contractId)
+          .select()
+          .single();
+        if (cancelError) return json({ error: cancelError.message }, 500);
+        await admin.from('contract_audit_events').insert({
+          contract_id: contractId,
+          actor_id: user.id,
+          event_type: 'cancelled',
+          event_data: { from_status: contract.status, version: cancelled.version },
+        });
+        return json({ contract: cancelled });
+      }
+
+      if (body.action === 'issue' && profile?.role === 'landlord') {
+        if (!['draft', 'landlord_review'].includes(contract.status)) {
+          return json({ error: 'Only draft agreements can be issued' }, 409);
+        }
+        const draftText = String(contract.draft_text || contract.raw_text || '').trim();
+        if (!draftText) return json({ error: 'Agreement draft is empty' }, 400);
+        const { data: updated, error: updateError } = await admin
+          .from('contracts')
+          .update({
+            status: 'issued',
+            issued_at: new Date().toISOString(),
+            issued_by: user.id,
+            draft_text: draftText,
+            raw_text: draftText,
+            updated_at: new Date().toISOString(),
+          })
+          .eq('id', contractId)
+          .select()
+          .single();
+        if (updateError) return json({ error: updateError.message }, 500);
+        await admin.from('contract_audit_events').insert({
+          contract_id: contractId,
+          actor_id: user.id,
+          event_type: 'issued',
+          event_data: { version: updated.version },
+        });
+        const { data: occupants } = await admin
+          .from('tenancy_occupants')
+          .select('user_id')
+          .eq('tenancy_id', tenancy.id)
+          .not('user_id', 'is', null);
+        for (const occupant of occupants || []) {
+          await createNotification(admin, {
+            userId: occupant.user_id,
+            type: 'agreement_issued',
+            message: 'A tenancy agreement is ready for your review and signature.',
+            eventKey: `agreement_issued:${contractId}:${occupant.user_id}`,
+            data: { contract_id: contractId, tenancy_id: tenancy.id },
+          });
+        }
+        return json({ contract: updated });
+      }
+
+      if (body.action === 'tenant_sign' && profile?.role === 'tenant') {
+        if (contract.status !== 'issued') return json({ error: 'Agreement is not ready for tenant signature' }, 409);
+        const signatureName = String(body.signature_name || '').trim();
+        if (!signatureName || body.signature_consent !== true) {
+          return json({ error: 'Typed signature name and explicit electronic-signature consent are required' }, 400);
+        }
+        const now = new Date().toISOString();
+        const { data: updated, error: updateError } = await admin
+          .from('contracts')
+          .update({
+            status: 'tenant_signed',
+            tenant_reviewed_at: now,
+            tenant_signed_at: now,
+            tenant_signature_name: signatureName,
+            tenant_signature_consent: true,
+            updated_at: now,
+          })
+          .eq('id', contractId)
+          .select()
+          .single();
+        if (updateError) return json({ error: updateError.message }, 500);
+        await admin.from('contract_audit_events').insert({
+          contract_id: contractId,
+          actor_id: user.id,
+          event_type: 'tenant_signed',
+          event_data: { signature_name: signatureName, version: updated.version, consent: true },
+          ip_address: request.headers.get('x-forwarded-for') || null,
+          user_agent: request.headers.get('user-agent') || null,
+        });
+        await createNotification(admin, {
+          userId: tenancy.landlord_id,
+          type: 'agreement_tenant_signed',
+          message: 'The tenant has signed the tenancy agreement and it requires countersigning.',
+          eventKey: `agreement_tenant_signed:${contractId}`,
+          data: { contract_id: contractId, tenancy_id: tenancy.id },
+        });
+        return json({ contract: updated });
+      }
+
+      if (body.action === 'landlord_countersign' && profile?.role === 'landlord') {
+        if (contract.status !== 'tenant_signed') return json({ error: 'Tenant signature is required before countersigning' }, 409);
+        const signatureName = String(body.signature_name || '').trim();
+        if (!signatureName || body.signature_consent !== true) {
+          return json({ error: 'Landlord signature name and explicit consent are required' }, 400);
+        }
+        const now = new Date().toISOString();
+        const { data: updated, error: updateError } = await admin
+          .from('contracts')
+          .update({
+            status: 'countersigned',
+            landlord_countersigned_at: now,
+            landlord_signature_name: signatureName,
+            landlord_signature_consent: true,
+            updated_at: now,
+          })
+          .eq('id', contractId)
+          .select()
+          .single();
+        if (updateError) return json({ error: updateError.message }, 500);
+        await admin.from('contract_audit_events').insert({
+          contract_id: contractId,
+          actor_id: user.id,
+          event_type: 'landlord_countersigned',
+          event_data: { signature_name: signatureName, version: updated.version, consent: true },
+          ip_address: request.headers.get('x-forwarded-for') || null,
+          user_agent: request.headers.get('user-agent') || null,
+        });
+        const [{ data: landlordProfile }, { data: tenantProfile }] = await Promise.all([
+          admin.from('profiles').select('name,email').eq('id', user.id).maybeSingle(),
+          admin.from('profiles').select('name,email').eq('id', tenancy.tenant_id).maybeSingle(),
+        ]);
+        const signedPdf = await createAgreementPdfBuffer({
+          contract: updated,
+          tenancy,
+          landlordName: landlordProfile?.name || landlordProfile?.email,
+          tenantName: tenantProfile?.name || tenantProfile?.email,
+        });
+        const signedPath = `${user.id}/${contractId}/v${updated.version || 1}-countersigned.pdf`;
+        const { error: signedUploadError } = await admin.storage.from('contracts').upload(signedPath, signedPdf, {
+          contentType: 'application/pdf',
+          upsert: false,
+        });
+        if (signedUploadError) return json({ error: `Countersigned PDF could not be stored: ${signedUploadError.message}` }, 500);
+        await admin
+          .from('contracts')
+          .update({ signed_file_path: signedPath, updated_at: new Date().toISOString() })
+          .eq('id', contractId);
+        const { data: occupants } = await admin
+          .from('tenancy_occupants')
+          .select('user_id')
+          .eq('tenancy_id', tenancy.id)
+          .not('user_id', 'is', null);
+        for (const occupant of occupants || []) {
+          await createNotification(admin, {
+            userId: occupant.user_id,
+            type: 'agreement_countersigned',
+            message: 'The tenancy agreement has been countersigned.',
+            eventKey: `agreement_countersigned:${contractId}:${occupant.user_id}`,
+            data: { contract_id: contractId, tenancy_id: tenancy.id },
+          });
+        }
+        return json({ contract: updated });
+      }
+
+      return json({ error: 'Unsupported agreement action' }, 400);
     }
 
     // ===== INSPECTION SCHEDULING =====
@@ -3369,15 +4667,21 @@ async function handle(request, { params }) {
           .eq('user_id', user.id);
         const tenancyIds = [...new Set((occupancy || []).map((item) => item.tenancy_id).filter(Boolean))];
         if (tenancyIds.length === 0) return json({ inspections: [] });
+        const { data: activeTenancies } = await admin
+          .from('tenancies')
+          .select('id,status,end_date')
+          .in('id', tenancyIds);
+        const activeTenancyIds = (activeTenancies || []).filter(tenancyIsActive).map((tenancy) => tenancy.id);
+        if (!activeTenancyIds.length) return json({ inspections: [] });
         query = query.in('property_id', propertyIds);
-        query = query.or(`created_by.eq.${user.id},tenancy_id.in.(${tenancyIds.join(',')})`);
+        query = query.in('tenancy_id', activeTenancyIds);
       }
       const { data, error } = await query;
       if (error) return json({ error: error.message }, 500);
       const inspections = await Promise.all((data || []).map(async (inspection) => ({
         ...inspection,
-        before_photos_json: await signStorageReferences(admin, 'inspections', inspection.before_photos_json || []),
-        after_photos_json: await signStorageReferences(admin, 'inspections', inspection.after_photos_json || []),
+        before_photos_json: await signStorageReferences(admin, 'inspections', inspection.before_photos_json || [], 900, inspection.created_by || []),
+        after_photos_json: await signStorageReferences(admin, 'inspections', inspection.after_photos_json || [], 900, inspection.created_by || []),
       })));
       return json({ inspections });
     }
@@ -3386,11 +4690,38 @@ async function handle(request, { params }) {
       if (profile?.role !== 'landlord') return json({ error: 'Only landlords can schedule inspections' }, 403);
       const body = await request.json();
       if (!body.property_id || !body.scheduled_at) return json({ error: 'property_id and scheduled_at required' }, 400);
-      const allowed = (await getUserPropertyIds(admin, user.id)).includes(body.property_id);
-      if (!allowed) return json({ error: 'Not authorized for this property' }, 403);
-      const { data: occupancy } = body.tenancy_id
-        ? await admin.from('tenancy_occupants').select('user_id').eq('tenancy_id', body.tenancy_id).not('user_id', 'is', null)
-        : { data: [] };
+      const { data: property, error: propertyError } = await admin
+        .from('properties')
+        .select('id, landlord_id, building_id')
+        .eq('id', body.property_id)
+        .maybeSingle();
+      if (propertyError) return json({ error: propertyError.message }, 500);
+      if (!property || property.landlord_id !== user.id) return json({ error: 'Not authorized for this property' }, 403);
+
+      let occupancy = [];
+      if (body.tenancy_id) {
+        const { data: tenancy, error: tenancyError } = await admin
+          .from('tenancies')
+          .select('id, landlord_id, property_id, building_id, status, end_date')
+          .eq('id', body.tenancy_id)
+          .maybeSingle();
+        if (tenancyError) return json({ error: tenancyError.message }, 500);
+        if (!tenancy) return json({ error: 'Tenancy not found' }, 404);
+        const tenancyMatchesProperty = tenancy.property_id === property.id
+          || (property.building_id && tenancy.building_id === property.building_id);
+        if (tenancy.landlord_id !== user.id || !tenancyMatchesProperty) {
+          return json({ error: 'Tenancy does not belong to this landlord or property' }, 403);
+        }
+        if (!tenancyIsActive(tenancy)) return json({ error: 'Cannot schedule an inspection for an inactive tenancy' }, 409);
+
+        const { data: linkedOccupants, error: occupantError } = await admin
+          .from('tenancy_occupants')
+          .select('user_id')
+          .eq('tenancy_id', tenancy.id)
+          .not('user_id', 'is', null);
+        if (occupantError) return json({ error: occupantError.message }, 500);
+        occupancy = linkedOccupants || [];
+      }
       const { data, error } = await admin.from('inspections').insert({
         property_id: body.property_id,
         tenancy_id: body.tenancy_id || null,
@@ -3433,8 +4764,8 @@ async function handle(request, { params }) {
       } catch (error) {
         return json({ error: error.message }, 400);
       }
-      const beforeSignedUrls = await signStorageReferences(admin, 'inspections', beforePaths);
-      const afterSignedUrls = await signStorageReferences(admin, 'inspections', afterPaths);
+      const beforeSignedUrls = await signStorageReferences(admin, 'inspections', beforePaths, 900, user.id);
+      const afterSignedUrls = await signStorageReferences(admin, 'inspections', afterPaths, 900, user.id);
       await ensureAiRunAllowed(admin, user, profile);
       const ai = await aiCompareInspection(beforeSignedUrls, afterSignedUrls);
       await chargeAiRun(admin, user, profile);
@@ -3465,9 +4796,35 @@ async function handle(request, { params }) {
       const body = await request.json();
       const { property_id, tenancy_id, title, description, photo_urls } = body;
       if (!property_id || !title) return json({ error: 'property_id and title required' }, 400);
-      const allowed = profile?.role === 'landlord'
-        ? (await getUserPropertyIds(admin, user.id)).includes(property_id)
-        : (await getTenantPropertyIds(admin, user.id)).includes(property_id);
+      let allowed = false;
+      if (profile?.role === 'landlord') {
+        allowed = (await getUserPropertyIds(admin, user.id)).includes(property_id);
+        if (allowed && tenancy_id) {
+          const { data: tenancy, error: tenancyError } = await admin
+            .from('tenancies')
+            .select('id, property_id, landlord_id')
+            .eq('id', tenancy_id)
+            .maybeSingle();
+          if (tenancyError) return json({ error: tenancyError.message }, 500);
+          allowed = tenancy?.landlord_id === user.id && tenancy.property_id === property_id;
+        }
+      } else {
+        if (!tenancy_id) return json({ error: 'An active tenancy_id is required' }, 400);
+        const { data: tenancy, error: tenancyError } = await admin
+          .from('tenancies')
+          .select('id, property_id, status, end_date')
+          .eq('id', tenancy_id)
+          .maybeSingle();
+        if (tenancyError) return json({ error: tenancyError.message }, 500);
+        const { data: occupant, error: occupantError } = await admin
+          .from('tenancy_occupants')
+          .select('id')
+          .eq('tenancy_id', tenancy_id)
+          .eq('user_id', user.id)
+          .maybeSingle();
+        if (occupantError) return json({ error: occupantError.message }, 500);
+        allowed = !!occupant && tenancyIsActive(tenancy) && tenancy.property_id === property_id;
+      }
       if (!allowed) return json({ error: 'Not authorized for this property' }, 403);
 
       let photoPaths;
@@ -3476,7 +4833,7 @@ async function handle(request, { params }) {
       } catch (error) {
         return json({ error: error.message }, 400);
       }
-      const signedPhotoUrls = await signStorageReferences(admin, 'issues', photoPaths);
+      const signedPhotoUrls = await signStorageReferences(admin, 'issues', photoPaths, 900, user.id);
       await ensureAiRunAllowed(admin, user, profile);
       let aiDraft = null;
       try {
@@ -3511,12 +4868,28 @@ async function handle(request, { params }) {
     const issueMatch = path.match(/^issues\/([^/]+)$/);
     if (issueMatch && method === 'PATCH') {
       const body = await request.json();
-      const { data: existing } = await admin.from('issues').select('created_by, property_id').eq('id', issueMatch[1]).maybeSingle();
+      const { data: existing } = await admin.from('issues').select('created_by, property_id, tenancy_id').eq('id', issueMatch[1]).maybeSingle();
       if (!existing) return json({ error: 'Issue not found' }, 404);
       const allowed = profile?.role === 'landlord'
         ? (await getUserPropertyIds(admin, user.id)).includes(existing.property_id)
         : existing.created_by === user.id;
       if (!allowed) return json({ error: 'Not authorized' }, 403);
+      if (profile?.role === 'tenant') {
+        const { data: tenancy, error: tenancyError } = await admin
+          .from('tenancies')
+          .select('status,end_date')
+          .eq('id', existing.tenancy_id)
+          .maybeSingle();
+        if (tenancyError) return json({ error: tenancyError.message }, 500);
+        const { data: occupant, error: occupantError } = await admin
+          .from('tenancy_occupants')
+          .select('id')
+          .eq('tenancy_id', existing.tenancy_id)
+          .eq('user_id', user.id)
+          .maybeSingle();
+        if (occupantError) return json({ error: occupantError.message }, 500);
+        if (!occupant || !tenancyIsActive(tenancy)) return json({ error: 'This tenancy is no longer active' }, 403);
+      }
       const { data, error } = await admin
         .from('issues')
         .update({ status: body.status })
@@ -3533,11 +4906,38 @@ async function handle(request, { params }) {
         ? await getUserPropertyIds(admin, user.id)
         : await getTenantPropertyIds(admin, user.id);
       if (propIds.length === 0) return json({ compliance: [] });
-      const { data, error } = await admin
+      let query = admin
         .from('compliance_items')
-        .select('*, properties(address_line1, postcode)')
-        .in('property_id', propIds)
+        .select('*, properties(address_line1, postcode), buildings(name,address_line1,postcode)')
         .order('expiry_date', { ascending: true });
+      if (profile?.role === 'landlord') {
+        const { data: ownedBuildings } = await admin
+          .from('buildings')
+          .select('id')
+          .eq('landlord_id', user.id);
+        const buildingIds = (ownedBuildings || []).map((building) => building.id);
+        const clauses = [];
+        if (propIds.length) clauses.push(`property_id.in.(${propIds.join(',')})`);
+        if (buildingIds.length) clauses.push(`building_id.in.(${buildingIds.join(',')})`);
+        if (!clauses.length) return json({ compliance: [] });
+        query = query.or(clauses.join(','));
+      } else {
+        const occupancy = await admin.from('tenancy_occupants').select('tenancy_id').eq('user_id', user.id);
+        const tenancyIds = [...new Set((occupancy.data || []).map((item) => item.tenancy_id).filter(Boolean))];
+        const { data: tenancies } = tenancyIds.length
+          ? await admin.from('tenancies').select('building_id,status,end_date').in('id', tenancyIds)
+          : { data: [] };
+        const buildingIds = [...new Set((tenancies || []).filter(tenancyIsActive).map((tenancy) => tenancy.building_id).filter(Boolean))];
+        const clauses = [];
+        if (propIds.length) clauses.push(`property_id.in.(${propIds.join(',')})`);
+        if (buildingIds.length) clauses.push(`building_id.in.(${buildingIds.join(',')})`);
+        if (!clauses.length) return json({ compliance: [] });
+        query = query
+          .eq('shared_with_tenant', true)
+          .eq('document_status', 'verified_by_landlord')
+          .or(clauses.join(','));
+      }
+      const { data, error } = await query;
       if (error) return json({ error: error.message }, 500);
       if (profile?.role === 'landlord') {
         for (const item of data || []) {
@@ -3560,15 +4960,44 @@ async function handle(request, { params }) {
     if (path === 'compliance' && method === 'POST') {
       if (profile?.role !== 'landlord') return json({ error: 'Only landlords can manage compliance' }, 403);
       const body = await request.json();
-      const owned = (await getUserPropertyIds(admin, user.id)).includes(body.property_id);
-      if (!owned) return json({ error: 'Not authorized for this property' }, 403);
+      if (!body.property_id && !body.building_id) return json({ error: 'Property or building required' }, 400);
+      if (body.property_id) {
+        const owned = (await getUserPropertyIds(admin, user.id)).includes(body.property_id);
+        if (!owned) return json({ error: 'Not authorized for this property' }, 403);
+      }
+      if (body.building_id) {
+        const { data: building, error: buildingError } = await admin
+          .from('buildings')
+          .select('id')
+          .eq('id', body.building_id)
+          .eq('landlord_id', user.id)
+          .maybeSingle();
+        if (buildingError) return json({ error: buildingError.message }, 500);
+        if (!building) return json({ error: 'Not authorized for this building' }, 403);
+      }
+      let filePath = null;
+      if (body.file_path) {
+        try {
+          [filePath] = validateOwnedStorageReferences(user.id, 'documents', [body.file_path]);
+        } catch (error) {
+          return json({ error: error.message }, 400);
+        }
+      }
 
       const { data, error } = await admin
         .from('compliance_items')
         .insert({
           property_id: body.property_id,
+          building_id: body.building_id || null,
           type: body.type,
+          issue_date: body.issue_date || null,
           expiry_date: body.expiry_date,
+          file_path: filePath,
+          document_status: body.document_status || 'unverified',
+          shared_with_tenant: !!body.shared_with_tenant,
+          reviewed_by: body.document_status === 'verified_by_landlord' ? user.id : null,
+          reviewed_at: body.document_status === 'verified_by_landlord' ? new Date().toISOString() : null,
+          uploaded_by: user.id,
         })
         .select()
         .single();
@@ -3580,9 +5009,20 @@ async function handle(request, { params }) {
     const compDelMatch = path.match(/^compliance\/([^/]+)$/);
     if (compDelMatch && method === 'DELETE') {
       if (profile?.role !== 'landlord') return json({ error: 'Only landlords can manage compliance' }, 403);
-      const { data: existing } = await admin.from('compliance_items').select('property_id').eq('id', compDelMatch[1]).maybeSingle();
+      const { data: existing } = await admin.from('compliance_items').select('property_id,building_id').eq('id', compDelMatch[1]).maybeSingle();
       if (!existing) return json({ error: 'Compliance item not found' }, 404);
-      const owned = (await getUserPropertyIds(admin, user.id)).includes(existing.property_id);
+      let owned = false;
+      if (existing.property_id) {
+        owned = (await getUserPropertyIds(admin, user.id)).includes(existing.property_id);
+      } else if (existing.building_id) {
+        const { data: building } = await admin
+          .from('buildings')
+          .select('id')
+          .eq('id', existing.building_id)
+          .eq('landlord_id', user.id)
+          .maybeSingle();
+        owned = !!building;
+      }
       if (!owned) return json({ error: 'Not authorized' }, 403);
       const { error } = await admin.from('compliance_items').delete().eq('id', compDelMatch[1]);
       if (error) return json({ error: error.message }, 400);
@@ -3603,6 +5043,22 @@ async function handle(request, { params }) {
         ? (await getUserPropertyIds(admin, user.id)).includes(issue.property_id)
         : issue.created_by === user.id;
       if (!owned) return json({ error: 'Not authorized' }, 403);
+      if (profile?.role === 'tenant') {
+        const { data: tenancy, error: tenancyError } = await admin
+          .from('tenancies')
+          .select('status,end_date')
+          .eq('id', issue.tenancy_id)
+          .maybeSingle();
+        if (tenancyError) return json({ error: tenancyError.message }, 500);
+        const { data: occupant, error: occupantError } = await admin
+          .from('tenancy_occupants')
+          .select('id')
+          .eq('tenancy_id', issue.tenancy_id)
+          .eq('user_id', user.id)
+          .maybeSingle();
+        if (occupantError) return json({ error: occupantError.message }, 500);
+        if (!occupant || !tenancyIsActive(tenancy)) return json({ error: 'This tenancy is no longer active' }, 403);
+      }
       if (!issue.ai_drafted_message) return json({ error: 'No AI draft on this issue' }, 400);
 
       let draft;
@@ -3642,13 +5098,27 @@ async function handle(request, { params }) {
         if (ids.length === 0) return json({ issues: [] });
         q = q.in('property_id', ids);
       } else {
-        q = q.eq('created_by', user.id);
+        const { data: occupancy, error: occupancyError } = await admin
+          .from('tenancy_occupants')
+          .select('tenancy_id')
+          .eq('user_id', user.id);
+        if (occupancyError) return json({ error: occupancyError.message }, 500);
+        const tenancyIds = [...new Set((occupancy || []).map((item) => item.tenancy_id).filter(Boolean))];
+        if (!tenancyIds.length) return json({ issues: [] });
+        const { data: linkedTenancies, error: tenancyError } = await admin
+          .from('tenancies')
+          .select('id,status,end_date')
+          .in('id', tenancyIds);
+        if (tenancyError) return json({ error: tenancyError.message }, 500);
+        const activeTenancyIds = (linkedTenancies || []).filter(tenancyIsActive).map((tenancy) => tenancy.id);
+        if (!activeTenancyIds.length) return json({ issues: [] });
+        q = q.eq('created_by', user.id).in('tenancy_id', activeTenancyIds);
       }
       const { data, error } = await q;
       if (error) return json({ error: error.message }, 500);
       const issues = await Promise.all((data || []).map(async (issue) => ({
         ...issue,
-        photos_json: await signStorageReferences(admin, 'issues', issue.photos_json || []),
+        photos_json: await signStorageReferences(admin, 'issues', issue.photos_json || [], 900, issue.created_by || []),
       })));
       return json({ issues });
     }
