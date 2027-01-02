@@ -10,10 +10,10 @@ const fetchImpl = global.fetch || ((...args) => import('undici').then(({ fetch }
 
 function launchDevServer() {
   console.log(`Starting dev server on ${baseUrl}...`);
-  const nextBin = path.join(root, 'node_modules', '.bin', 'next');
-  const dev = spawn(`cross-env NODE_OPTIONS=--max-old-space-size=2048 "${nextBin}" dev --hostname 127.0.0.1 --port ${port}`, {
+  const nextBin = path.join(root, 'node_modules', 'next', 'dist', 'bin', 'next');
+  const dev = spawn(process.execPath, [nextBin, 'dev', '--hostname', '127.0.0.1', '--port', port], {
     cwd: root,
-    shell: true,
+    env: { ...process.env, NODE_OPTIONS: '--max-old-space-size=2048' },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
 
@@ -25,9 +25,10 @@ function launchDevServer() {
   });
 
   const cleanup = async () => {
-    if (!dev.killed) {
+    if (dev.exitCode === null && !dev.killed) {
       dev.kill('SIGTERM');
       await delay(500);
+      if (dev.exitCode === null) dev.kill('SIGKILL');
     }
   };
 
@@ -95,7 +96,19 @@ async function runTests() {
     { method: 'POST', path: '/api/contracts/generate', body: {}, expectedStatus: 401 },
     { method: 'GET', path: '/api/buildings', expectedStatus: 401 },
     { method: 'POST', path: '/api/buildings', body: {}, expectedStatus: 401 },
+    { method: 'GET', path: '/api/buildings/test-building', expectedStatus: 401 },
+    { method: 'PATCH', path: '/api/buildings/test-building', body: {}, expectedStatus: 401 },
+    { method: 'DELETE', path: '/api/buildings/test-building', expectedStatus: 401 },
+    { method: 'GET', path: '/api/properties', expectedStatus: 401 },
+    { method: 'POST', path: '/api/properties', body: {}, expectedStatus: 401 },
+    { method: 'PATCH', path: '/api/properties/test-property', body: {}, expectedStatus: 401 },
+    { method: 'DELETE', path: '/api/properties/test-property', expectedStatus: 401 },
     { method: 'GET', path: '/api/rooms', expectedStatus: 401 },
+    { method: 'POST', path: '/api/rooms', body: {}, expectedStatus: 401 },
+    { method: 'PATCH', path: '/api/rooms/test-room', body: {}, expectedStatus: 401 },
+    { method: 'DELETE', path: '/api/rooms/test-room', expectedStatus: 401 },
+    { method: 'GET', path: '/api/communal-areas', expectedStatus: 401 },
+    { method: 'POST', path: '/api/communal-areas', body: {}, expectedStatus: 401 },
     { method: 'GET', path: '/api/compliance', expectedStatus: 401 },
     { method: 'POST', path: '/api/inventory-shares/test-share/comments', body: {}, expectedStatus: 401 },
     { method: 'POST', path: '/api/inventory-shares/test-share/acknowledgement', body: {}, expectedStatus: 401 },

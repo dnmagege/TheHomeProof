@@ -1,7 +1,7 @@
 'use client';
 
 import Link from 'next/link';
-import { useEffect, useState, useCallback } from 'react';
+import { useEffect, useState, useCallback, useRef } from 'react';
 import { useRouter } from 'next/navigation';
 import { getSupabaseClient } from '@/lib/supabaseClient';
 import { Button } from '@/components/ui/button';
@@ -16,12 +16,21 @@ import { Textarea } from '@/components/ui/textarea';
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogTrigger, DialogFooter } from '@/components/ui/dialog';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { toast } from 'sonner';
+import {
+  DOCUMENT_CATEGORIES,
+  MAX_DOCUMENT_SIZE_ERROR,
+  MAX_DOCUMENT_SIZE_BYTES,
+  sanitizeOriginalFilename,
+  validateDocumentUpload,
+} from '@/lib/documentVault.mjs';
 import { Sheet, SheetContent, SheetTrigger } from '@/components/ui/sheet';
 import { Building2, Sparkles, FileText, Camera, Wrench, ShieldCheck, LogOut, Plus, Loader2, ArrowRight, CheckCircle2, AlertTriangle, ScanSearch, Home, ChevronLeft, Upload, Send, Trash2, Calendar, Mail, TrendingUp, Bot, MessageSquare, Menu, X, Copy, Bell } from 'lucide-react';
 import { t, detectLocale, saveLocale, formatCurrency } from '@/lib/i18n';
 import { useLocaleState, ThemeToggle, SettingsDialog, AIRentEstimator, AICoPilot, AIDisputeBuilder, PrintInventoryButton } from '@/lib/features';
 import { getPromotionConfig } from '@/lib/promotion';
 import { getPropertyEntitlement } from '@/lib/propertyEntitlements';
+import { buildPropertyHierarchy, hasDuplicateUnitLabel } from '@/lib/propertyHierarchy.mjs';
+import { selectTenantTenancy, summarizeLandlordPortfolio } from '@/lib/dashboardData.mjs';
 
 const supabase = getSupabaseClient();
 const invitationAcceptanceRequests = new Map();
@@ -809,10 +818,18 @@ function PropertyPhotosDialog({ property, detail, onSaved }) {
 
 function AIInventoryTool({ properties, loc }) {
   const [propertyId, setPropertyId] = useState('');
+  const [inventoryTitle, setInventoryTitle] = useState('');
+  const [tenancyId, setTenancyId] = useState('');
+  const [roomId, setRoomId] = useState('');
+  const [communalAreaId, setCommunalAreaId] = useState('');
+  const [rooms, setRooms] = useState([]);
+  const [communalAreas, setCommunalAreas] = useState([]);
   const [files, setFiles] = useState([]);
   const [previews, setPreviews] = useState([]);
   const [loading, setLoading] = useState(false);
   const [result, setResult] = useState(null);
+  const [manualMode, setManualMode] = useState(false);
+  const [requestId, setRequestId] = useState('');
   const [inventoryId, setInventoryId] = useState('');
   const [savedInventories, setSavedInventories] = useState([]);
   const [saving, setSaving] = useState(false);
@@ -820,19 +837,42 @@ function AIInventoryTool({ properties, loc }) {
   const [tenancies, setTenancies] = useState([]);
   const [shareTenancyId, setShareTenancyId] = useState('');
   const [sharing, setSharing] = useState(false);
-  const [reviewDetails, setReviewDetails] = useState({ shares: [], comments: [] });
+  const [reviewDetails, setReviewDetails] = useState({ shares: [], comments: [], versions: [] });
+  const [landlordComment, setLandlordComment] = useState('');
 
   useEffect(() => {
     let active = true;
     if (!propertyId) {
       setSavedInventories([]);
+      setRooms([]);
       return () => { active = false; };
     }
     api(`properties/${propertyId}`)
-      .then((response) => { if (active) setSavedInventories(response.inventories || []); })
+      .then((response) => {
+        if (active) {
+          setSavedInventories(response.inventories || []);
+          setRooms(response.rooms || []);
+        }
+      })
       .catch((error) => { if (active) toast.error(error.message || 'Unable to load saved inventories'); });
     return () => { active = false; };
   }, [propertyId]);
+
+  useEffect(() => {
+    let active = true;
+    if (!propertyId) {
+      setCommunalAreas([]);
+      return () => { active = false; };
+    }
+    const property = properties.find((item) => item.id === propertyId);
+    const scope = property?.building_id
+      ? `building_id=${encodeURIComponent(property.building_id)}`
+      : `property_id=${encodeURIComponent(propertyId)}`;
+    api(`communal-areas?${scope}`)
+      .then((response) => { if (active) setCommunalAreas(response.communal_areas || []); })
+      .catch((error) => { if (active) toast.error(error.message || 'Unable to load communal areas'); });
+    return () => { active = false; };
+  }, [api, properties, propertyId]);
 
   useEffect(() => {
     let active = true;
@@ -845,7 +885,7 @@ function AIInventoryTool({ properties, loc }) {
         const property = properties.find((item) => item.id === propertyId);
         const matches = (response.tenancies || []).filter((tenancy) => (
           tenancy.property_id === propertyId
-          || (property?.building_id && tenancy.building_id === property.building_id)
+          || (property?.building_id && tenancy.scope === 'building' && tenancy.building_id === property.building_id)
         ));
         if (active) setTenancies(matches);
       })
@@ -856,12 +896,12 @@ function AIInventoryTool({ properties, loc }) {
   useEffect(() => {
     let active = true;
     if (!inventoryId) {
-      setReviewDetails({ shares: [], comments: [] });
+      setReviewDetails({ shares: [], comments: [], versions: [] });
       return () => { active = false; };
     }
     api(`inventories/${inventoryId}`)
       .then((response) => {
-        if (active) setReviewDetails({ shares: response.shares || [], comments: response.comments || [] });
+        if (active) setReviewDetails({ shares: response.shares || [], comments: response.comments || [], versions: response.versions || [] });
       })
       .catch((error) => { if (active) toast.error(error.message || 'Unable to load inventory review'); });
     return () => { active = false; };
@@ -877,6 +917,8 @@ function AIInventoryTool({ properties, loc }) {
 
   async function generate() {
     if (!propertyId || files.length === 0) { toast.error('Pick a property and at least one photo'); return; }
+    const activeRequestId = requestId || crypto.randomUUID();
+    setRequestId(activeRequestId);
     setLoading(true); setResult(null); setInventoryId('');
     try {
       toast.info('Uploading photos...');
@@ -885,13 +927,67 @@ function AIInventoryTool({ properties, loc }) {
       toast.info('AI is analyzing photos...');
       const { inventory } = await api('inventories/generate', {
         method: 'POST',
-        body: JSON.stringify({ property_id: propertyId, photo_paths: photoPaths }),
+        body: JSON.stringify({
+          property_id: propertyId,
+          building_id: properties.find((property) => property.id === propertyId)?.building_id || null,
+          tenancy_id: tenancyId || null,
+          room_id: roomId || null,
+          communal_area_id: communalAreaId || null,
+          title: inventoryTitle.trim() || undefined,
+          request_id: activeRequestId,
+          photo_paths: photoPaths,
+        }),
       });
       setResult(inventory.ai_inventory_json);
       setInventoryId(inventory.id);
+      setInventoryTitle(inventory.title || '');
+      setManualMode(false);
+      setRequestId('');
       setSavedInventories((current) => [inventory, ...current.filter((saved) => saved.id !== inventory.id)]);
       toast.success('Inventory generated!');
     } catch (e) { toast.error(e.message); } finally { setLoading(false); }
+  }
+
+  async function createManualInventory() {
+    if (!propertyId) { toast.error('Pick a property first'); return; }
+    if (!inventoryTitle.trim()) { toast.error('Enter an inventory title'); return; }
+    const activeRequestId = requestId || crypto.randomUUID();
+    setRequestId(activeRequestId);
+    setSaving(true);
+    try {
+      const photoPaths = [];
+      for (const file of files) photoPaths.push(await uploadPrivateEvidence(file));
+      const document = {
+        ...(result || { summary: '', rooms: [] }),
+        source: 'manual',
+        review_status: 'draft',
+      };
+      const { inventory } = await api('inventories', {
+        method: 'POST',
+        body: JSON.stringify({
+          property_id: propertyId,
+          building_id: properties.find((property) => property.id === propertyId)?.building_id || null,
+          tenancy_id: tenancyId || null,
+          room_id: roomId || null,
+          communal_area_id: communalAreaId || null,
+          title: inventoryTitle.trim(),
+          request_id: activeRequestId,
+          photo_paths: photoPaths,
+          ai_inventory_json: document,
+        }),
+      });
+      setResult(inventory.ai_inventory_json);
+      setInventoryId(inventory.id);
+      setInventoryTitle(inventory.title);
+      setRequestId('');
+      setManualMode(false);
+      setSavedInventories((current) => [inventory, ...current.filter((saved) => saved.id !== inventory.id)]);
+      toast.success('Inventory draft saved');
+    } catch (error) {
+      toast.error(error.message || 'Unable to save inventory draft');
+    } finally {
+      setSaving(false);
+    }
   }
 
   async function saveReview() {
@@ -900,10 +996,15 @@ function AIInventoryTool({ properties, loc }) {
     try {
       const { inventory } = await api(`inventories/${inventoryId}`, {
         method: 'PATCH',
-        body: JSON.stringify({ ai_inventory_json: result, base_version: result.version || 1 }),
+        body: JSON.stringify({
+          ai_inventory_json: result,
+          title: inventoryTitle,
+          status: 'reviewed',
+          base_version: result.version || 1,
+        }),
       });
       setResult(inventory.ai_inventory_json);
-      setSavedInventories((current) => current.map((saved) => saved.id === inventory.id ? inventory : saved));
+      setSavedInventories((current) => [inventory, ...current.filter((saved) => saved.id !== inventory.id)]);
       toast.success('Reviewed inventory saved');
     } catch (error) { toast.error(error.message || 'Unable to save reviewed inventory'); }
     finally { setSaving(false); }
@@ -919,10 +1020,47 @@ function AIInventoryTool({ properties, loc }) {
       });
       setShareTenancyId('');
       const response = await api(`inventories/${inventoryId}`);
-      setReviewDetails({ shares: response.shares || [], comments: response.comments || [] });
+      setReviewDetails({ shares: response.shares || [], comments: response.comments || [], versions: response.versions || [] });
       toast.success('Inventory shared with the tenancy');
     } catch (error) { toast.error(error.message || 'Unable to share inventory'); }
     finally { setSharing(false); }
+  }
+
+  async function unshareInventory(share) {
+    setSharing(true);
+    try {
+      await api(`inventories/${inventoryId}/share?tenancy_id=${encodeURIComponent(share.tenancy_id)}`, {
+        method: 'DELETE',
+      });
+      const response = await api(`inventories/${inventoryId}`);
+      setReviewDetails({ shares: response.shares || [], comments: response.comments || [], versions: response.versions || [] });
+      toast.success('Inventory access revoked; review history has been retained');
+    } catch (error) {
+      toast.error(error.message || 'Unable to unshare inventory');
+    } finally {
+      setSharing(false);
+    }
+  }
+
+  async function addLandlordComment(event, share) {
+    event.preventDefault();
+    const body = landlordComment.trim();
+    if (!body) return;
+    setSharing(true);
+    try {
+      await api(`inventory-shares/${share.id}/comments`, {
+        method: 'POST',
+        body: JSON.stringify({ finding_ref: 'summary', comment_type: 'comment', body, inventory_version: result?.version || 1 }),
+      });
+      setLandlordComment('');
+      const response = await api(`inventories/${inventoryId}`);
+      setReviewDetails({ shares: response.shares || [], comments: response.comments || [], versions: response.versions || [] });
+      toast.success('Shared landlord comment added');
+    } catch (error) {
+      toast.error(error.message || 'Unable to add landlord comment');
+    } finally {
+      setSharing(false);
+    }
   }
 
   const lang = loc?.language || 'en';
@@ -938,8 +1076,14 @@ function AIInventoryTool({ properties, loc }) {
           <Label>{t('properties', lang)}</Label>
           <Select value={propertyId} onValueChange={(value) => {
             setPropertyId(value);
+            setInventoryTitle('');
+            setTenancyId('');
+            setRoomId('');
+            setCommunalAreaId('');
             setInventoryId('');
             setResult(null);
+            setManualMode(false);
+            setRequestId('');
           }}>
             <SelectTrigger><SelectValue placeholder={t('selectProperty', lang)}/></SelectTrigger>
             <SelectContent>
@@ -947,18 +1091,65 @@ function AIInventoryTool({ properties, loc }) {
             </SelectContent>
           </Select>
         </div>
+        <div className="space-y-1">
+          <Label htmlFor="inventory-title">Inventory title</Label>
+          <Input id="inventory-title" value={inventoryTitle} maxLength={200} onChange={(event) => setInventoryTitle(event.target.value)} placeholder="e.g. Move-in inventory"/>
+        </div>
+        <div className="grid gap-3 md:grid-cols-3">
+          <div className="space-y-1">
+            <Label>Link tenancy (optional)</Label>
+            <Select value={tenancyId || 'none'} onValueChange={(value) => setTenancyId(value === 'none' ? '' : value)}>
+              <SelectTrigger><SelectValue placeholder="No tenancy selected"/></SelectTrigger>
+              <SelectContent>
+                <SelectItem value="none">No tenancy selected</SelectItem>
+                {tenancies.map((tenancy) => <SelectItem key={tenancy.id} value={tenancy.id}>{tenancy.property_label || tenancy.building_label || 'Tenancy'} · {tenancy.status}</SelectItem>)}
+              </SelectContent>
+            </Select>
+          </div>
+          <div className="space-y-1">
+            <Label>Room (optional)</Label>
+            <Select value={roomId || 'none'} onValueChange={(value) => {
+              setRoomId(value === 'none' ? '' : value);
+              if (value !== 'none') setCommunalAreaId('');
+            }}>
+              <SelectTrigger><SelectValue placeholder="Whole property"/></SelectTrigger>
+              <SelectContent>
+                <SelectItem value="none">Whole property</SelectItem>
+                {rooms.map((room) => <SelectItem key={room.id} value={room.id}>{room.name}</SelectItem>)}
+              </SelectContent>
+            </Select>
+          </div>
+          <div className="space-y-1">
+            <Label>Communal area (optional)</Label>
+            <Select value={communalAreaId || 'none'} onValueChange={(value) => {
+              setCommunalAreaId(value === 'none' ? '' : value);
+              if (value !== 'none') setRoomId('');
+            }}>
+              <SelectTrigger><SelectValue placeholder="No communal area"/></SelectTrigger>
+              <SelectContent>
+                <SelectItem value="none">No communal area</SelectItem>
+                {communalAreas.map((area) => <SelectItem key={area.id} value={area.id}>{area.name}</SelectItem>)}
+              </SelectContent>
+            </Select>
+          </div>
+        </div>
         {savedInventories.length > 0 && (
           <div>
             <Label>Saved inventories</Label>
             <Select value={inventoryId} onValueChange={(id) => {
               const saved = savedInventories.find((inventory) => inventory.id === id);
-              if (saved) { setInventoryId(saved.id); setResult(saved.ai_inventory_json); }
+              if (saved) {
+                setInventoryId(saved.id);
+                setResult(saved.ai_inventory_json);
+                setInventoryTitle(saved.title || '');
+                setManualMode(saved.ai_inventory_json?.source === 'manual');
+              }
             }}>
               <SelectTrigger><SelectValue placeholder="Choose a saved inventory"/></SelectTrigger>
               <SelectContent>
                 {savedInventories.map((inventory) => (
                   <SelectItem key={inventory.id} value={inventory.id}>
-                    {new Date(inventory.created_at).toLocaleDateString()} · {inventory.ai_inventory_json?.review_status || 'draft'}
+                    {inventory.title || new Date(inventory.created_at).toLocaleDateString()} · {inventory.status || inventory.ai_inventory_json?.review_status || 'draft'}
                   </SelectItem>
                 ))}
               </SelectContent>
@@ -975,10 +1166,26 @@ function AIInventoryTool({ properties, loc }) {
         <Button onClick={generate} disabled={loading} className="w-full bg-brand-500 hover:bg-brand-600">
           {loading ? <><Loader2 className="h-4 w-4 animate-spin mr-2"/>Generating...</> : <><Sparkles className="h-4 w-4 mr-2"/>{t('generateInventory', lang)}</>}
         </Button>
+        <div className="flex flex-wrap gap-2">
+          <Button type="button" variant="outline" onClick={() => {
+            setManualMode(true);
+            setInventoryId('');
+            setResult({ summary: '', rooms: [], source: 'manual', review_status: 'draft', version: 1 });
+            setInventoryTitle((current) => current || `${selectedProperty?.name || selectedProperty?.address_line1 || 'Property'} inventory`);
+            setRequestId('');
+          }} disabled={!propertyId || loading || saving}>
+            Create manually
+          </Button>
+          {manualMode && !inventoryId && (
+            <Button type="button" onClick={createManualInventory} disabled={saving || !propertyId || !inventoryTitle.trim()}>
+              {saving ? <><Loader2 className="h-4 w-4 animate-spin mr-2"/>Saving...</> : 'Save inventory draft'}
+            </Button>
+          )}
+        </div>
         {result && <>
-          <div className="rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900">
+          {result.source !== 'manual' && <div className="rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900">
             AI-generated observations are a draft, not verified evidence or a legal assessment. Review and correct each item before sharing or relying on it.
-          </div>
+          </div>}
           <div className="flex flex-wrap items-center justify-between gap-2">
             <Badge variant="outline">{result.review_status || 'draft'} · version {result.version || 1}</Badge>
             <Button type="button" onClick={saveReview} disabled={saving || !inventoryId}>
@@ -993,7 +1200,7 @@ function AIInventoryTool({ properties, loc }) {
                   <SelectTrigger><SelectValue placeholder="Choose an active tenancy"/></SelectTrigger>
                   <SelectContent>
                     {tenancies
-                      .filter((tenancy) => tenancy.status === 'active' && !reviewDetails.shares.some((share) => share.tenancy_id === tenancy.id))
+                      .filter((tenancy) => tenancy.status === 'active' && !reviewDetails.shares.some((share) => share.tenancy_id === tenancy.id && !share.revoked_at))
                       .map((tenancy) => <SelectItem key={tenancy.id} value={tenancy.id}>{tenancy.property_label || tenancy.building_label || 'Tenancy'} · {(tenancy.occupants || []).map((occupant) => occupant.email).filter(Boolean).join(', ') || 'Tenant'}</SelectItem>)}
                   </SelectContent>
                 </Select>
@@ -1003,16 +1210,35 @@ function AIInventoryTool({ properties, loc }) {
               </div>
               {reviewDetails.shares.map((share) => (
                 <div key={share.id} className="rounded border p-2 text-sm">
-                  <div>Shared {new Date(share.shared_at).toLocaleString()}</div>
+                  <div>{share.revoked_at ? `Unshared ${new Date(share.revoked_at).toLocaleString()}` : `Shared ${new Date(share.shared_at).toLocaleString()}`}</div>
                   <div>Receipt acknowledged: {share.receipt_acknowledged_at ? new Date(share.receipt_acknowledged_at).toLocaleString() : 'No'}</div>
                   <div>Tenant position: {share.tenant_position || 'not recorded'}{share.tenant_position_at ? ` · ${new Date(share.tenant_position_at).toLocaleString()}` : ''}</div>
+                  {!share.revoked_at && <div className="mt-2 flex flex-wrap items-center gap-2">
+                    <Button type="button" size="sm" variant="outline" disabled={sharing} onClick={() => unshareInventory(share)}>Unshare</Button>
+                    <form onSubmit={(event) => addLandlordComment(event, share)} className="flex min-w-0 flex-1 gap-2">
+                      <Input value={landlordComment} onChange={(event) => setLandlordComment(event.target.value)} maxLength={5000} placeholder="Add a comment visible to this tenancy"/>
+                      <Button type="submit" size="sm" disabled={sharing || !landlordComment.trim()}>Comment</Button>
+                    </form>
+                  </div>}
                 </div>
               ))}
-              {reviewDetails.comments.length === 0 ? <p className="text-sm text-slate-500">No tenant comments yet.</p> : (
+              {reviewDetails.versions.length > 0 && (
+                <div className="space-y-1">
+                  <h5 className="font-medium">Version history</h5>
+                  {reviewDetails.versions.map((version) => (
+                    <div key={version.version} className="text-xs text-slate-600">
+                      Version {version.version} · {version.snapshot?.status || 'saved'}
+                      {version.actor?.name ? ` · ${version.actor.name}` : ''}
+                      {version.created_at ? ` · ${new Date(version.created_at).toLocaleString()}` : ''}
+                    </div>
+                  ))}
+                </div>
+              )}
+              {reviewDetails.comments.length === 0 ? <p className="text-sm text-slate-500">No shared comments yet.</p> : (
                 <div className="space-y-2">
                   {reviewDetails.comments.map((comment) => (
                     <div key={comment.id} className="rounded border p-2 text-sm">
-                      <div className="flex flex-wrap justify-between gap-2"><Badge variant="outline">{comment.comment_type.replace('_', ' ')}</Badge><time className="text-xs text-slate-500">{new Date(comment.created_at).toLocaleString()}</time></div>
+                      <div className="flex flex-wrap justify-between gap-2"><Badge variant="outline">{comment.author?.role === 'landlord' ? 'Landlord comment' : comment.comment_type.replace('_', ' ')}</Badge><time className="text-xs text-slate-500">{comment.author?.name ? `${comment.author.name} · ` : ''}{new Date(comment.created_at).toLocaleString()}</time></div>
                       <p className="mt-1 text-xs text-slate-600">{JSON.stringify(comment.finding_snapshot)}</p>
                       <p className="mt-1">{comment.body}</p>
                     </div>
@@ -1029,7 +1255,7 @@ function AIInventoryTool({ properties, loc }) {
   );
 }
 
-function TenantInventoriesTab({ api }) {
+function TenantInventoriesTab({ api, tenancyId }) {
   const [inventories, setInventories] = useState([]);
   const [selectedShareId, setSelectedShareId] = useState('');
   const [loading, setLoading] = useState(true);
@@ -1041,7 +1267,7 @@ function TenantInventoriesTab({ api }) {
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      const response = await api('tenant/inventories');
+      const response = await api(`tenant/inventories${tenancyId ? `?tenancy_id=${encodeURIComponent(tenancyId)}` : ''}`);
       const rows = response.inventories || [];
       setInventories(rows);
       setSelectedShareId((current) => rows.some((row) => row.share.id === current) ? current : rows[0]?.share.id || '');
@@ -1050,7 +1276,7 @@ function TenantInventoriesTab({ api }) {
     } finally {
       setLoading(false);
     }
-  }, [api, profile?.role, properties]);
+  }, [api, tenancyId]);
 
   useEffect(() => { load(); }, [load]);
 
@@ -1135,13 +1361,25 @@ function TenantInventoriesTab({ api }) {
                   <SelectContent>
                     {inventories.map((inventory) => (
                       <SelectItem key={inventory.share.id} value={inventory.share.id}>
-                        {new Date(inventory.created_at).toLocaleDateString()} · {inventory.ai_inventory_json?.review_status || 'inventory'}
+                        {inventory.title || inventory.property_label || 'Inventory'} · v{inventory.ai_inventory_json?.version || 1}
                       </SelectItem>
                     ))}
                   </SelectContent>
                 </Select>
                 {selected && (
                   <>
+                    <div className="rounded border p-3 text-sm">
+                      <h3 className="font-semibold">{selected.title || 'Shared inventory'}</h3>
+                      <p>{selected.property_label}{selected.address ? ` · ${selected.address}` : ''}</p>
+                      {(selected.room_label || selected.communal_area_label) && (
+                        <p>Area: {selected.room_label || selected.communal_area_label}</p>
+                      )}
+                      <p className="text-xs text-slate-500">
+                        Created {new Date(selected.created_at).toLocaleString()}
+                        {selected.updated_at ? ` · Updated ${new Date(selected.updated_at).toLocaleString()}` : ''}
+                        {selected.creator?.name ? ` · By ${selected.creator.name}` : ''}
+                      </p>
+                    </div>
                     <p className="rounded border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900">
                       AI observations are not verified facts. Acknowledging receipt only records that you received this inventory; it does not mean you agree with it.
                     </p>
@@ -1210,7 +1448,7 @@ function TenantInventoriesTab({ api }) {
                       <h3 className="font-semibold">Feedback history</h3>
                       {(selected.comments || []).length === 0 ? <p className="text-sm text-slate-500">No comments yet.</p> : selected.comments.map((item) => (
                         <div key={item.id} className="rounded border p-3 text-sm">
-                          <div className="flex flex-wrap justify-between gap-2"><Badge variant="outline">{item.comment_type.replace('_', ' ')}</Badge><time className="text-xs text-slate-500">{new Date(item.created_at).toLocaleString()}</time></div>
+                          <div className="flex flex-wrap justify-between gap-2"><Badge variant="outline">{item.comment_type.replace('_', ' ')}</Badge><time className="text-xs text-slate-500">{item.author?.name ? `${item.author.name} · ` : ''}{new Date(item.created_at).toLocaleString()}</time></div>
                           <p className="mt-1 text-xs text-slate-600">Inventory v{item.inventory_version} · {JSON.stringify(item.finding_snapshot)}</p>
                           <p className="mt-1">{item.body}</p>
                         </div>
@@ -1232,6 +1470,27 @@ function TenantInventoriesTab({ api }) {
 }
 
 function InventoryResult({ data, editable = false, onChange = () => {} }) {
+  function addRoom() {
+    const currentRooms = data.rooms || [];
+    onChange({
+      ...data,
+      rooms: [...currentRooms, {
+        name: `Room ${currentRooms.length + 1}`,
+        walls_condition: 'unknown',
+        floor_condition: 'unknown',
+        overall_notes: '',
+        items: [],
+      }],
+    });
+  }
+  function addItem(roomIndex) {
+    onChange({
+      ...data,
+      rooms: data.rooms.map((room, index) => index === roomIndex
+        ? { ...room, items: [...room.items, { item: '', description: '', quantity: 1, condition: 'unknown', notes: '' }] }
+        : room),
+    });
+  }
   function updateRoom(roomIndex, field, value) {
     onChange({ ...data, rooms: data.rooms.map((room, index) => index === roomIndex ? { ...room, [field]: value } : room) });
   }
@@ -1278,18 +1537,21 @@ function InventoryResult({ data, editable = false, onChange = () => {} }) {
           </div>
           {editable ? <Textarea aria-label={`${room.name} notes`} value={room.overall_notes || ''} onChange={(event) => updateRoom(i, 'overall_notes', event.target.value)} className="mb-2"/> : room.overall_notes && <p className="text-xs text-slate-600 mb-2">{room.overall_notes}</p>}
           <table className="w-full text-sm">
-            <thead><tr className="text-left text-slate-500 text-xs"><th className="py-1">Item</th><th>Qty</th><th>Condition</th><th>Notes</th></tr></thead>
+            <thead><tr className="text-left text-slate-500 text-xs"><th className="py-1">Item</th><th>Description</th><th>Qty</th><th>Condition</th><th>Notes</th></tr></thead>
             <tbody>{(room.items||[]).map((it,j) => (
               <tr key={j} className="border-t">
                 <td className="py-1.5">{editable ? <Input aria-label={`Item ${j + 1}`} value={it.item || ''} onChange={(event) => updateItem(i, j, 'item', event.target.value)}/> : it.item}</td>
+                <td>{editable ? <Input aria-label={`Item ${j + 1} description`} value={it.description || ''} onChange={(event) => updateItem(i, j, 'description', event.target.value)}/> : it.description}</td>
                 <td>{editable ? <Input aria-label={`Item ${j + 1} quantity`} type="number" min="0" value={it.quantity ?? ''} onChange={(event) => updateItem(i, j, 'quantity', event.target.value === '' ? '' : Number(event.target.value))}/> : it.quantity}</td>
                 <td>{editable ? <Select value={it.condition || 'unknown'} onValueChange={(value) => updateItem(i, j, 'condition', value)}><SelectTrigger className="w-32"><SelectValue/></SelectTrigger><SelectContent>{['excellent', 'good', 'fair', 'poor', 'damaged', 'unknown'].map((value) => <SelectItem key={value} value={value}>{value}</SelectItem>)}</SelectContent></Select> : <ConditionBadge c={it.condition}/>}</td>
                 <td className="text-slate-600 text-xs">{editable ? <Input aria-label={`Item ${j + 1} notes`} value={it.notes || ''} onChange={(event) => updateItem(i, j, 'notes', event.target.value)}/> : it.notes}</td>
               </tr>
             ))}</tbody>
           </table>
+          {editable && <Button type="button" variant="outline" size="sm" onClick={() => addItem(i)}>Add item</Button>}
         </div>
       ))}
+      {editable && <Button type="button" variant="outline" onClick={addRoom}>Add room or area</Button>}
     </div>
   );
 }
@@ -1299,7 +1561,7 @@ function ConditionBadge({ c }) {
   return <span className={`text-xs px-2 py-0.5 rounded ${map[c] || 'bg-slate-100 text-slate-700'}`}>{c}</span>;
 }
 
-function AgreementWorkflow({ api, profile, properties }) {
+function AgreementWorkflow({ api, profile, properties, tenantTenancyId }) {
   const [tenancies, setTenancies] = useState([]);
   const [contracts, setContracts] = useState([]);
   const [tenancyId, setTenancyId] = useState('');
@@ -1307,6 +1569,8 @@ function AgreementWorkflow({ api, profile, properties }) {
   const [draftText, setDraftText] = useState('');
   const [signatureName, setSignatureName] = useState('');
   const [signatureConsent, setSignatureConsent] = useState(false);
+  const [declineReason, setDeclineReason] = useState('');
+  const [previewing, setPreviewing] = useState(false);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
 
@@ -1314,25 +1578,52 @@ function AgreementWorkflow({ api, profile, properties }) {
     setLoading(true);
     try {
       const [contractResult, tenancyResult] = await Promise.all([
-        api('contracts'),
+        profile?.role === 'tenant' && tenantTenancyId
+          ? api(`contracts?tenancy_id=${encodeURIComponent(tenantTenancyId)}`)
+          : api('contracts'),
         profile?.role === 'landlord' ? api('tenancies') : api('tenant/tenancies'),
       ]);
-      setContracts(contractResult.contracts || []);
-      setTenancies(tenancyResult.tenancies || []);
+      const contractRows = contractResult.contracts || [];
+      const tenancyRows = tenancyResult.tenancies || [];
+      setContracts(profile?.role === 'tenant' && tenantTenancyId
+        ? contractRows.filter((contract) => contract.tenancy_id === tenantTenancyId)
+        : contractRows);
+      setTenancies(profile?.role === 'tenant' && tenantTenancyId
+        ? tenancyRows.filter((tenancy) => tenancy.id === tenantTenancyId)
+        : tenancyRows);
+      if (profile?.role === 'tenant') setTenancyId(tenantTenancyId || '');
+      setSelectedContractId((current) => (
+        contractRows.some((contract) => contract.id === current && (profile?.role !== 'tenant' || contract.tenancy_id === tenantTenancyId))
+          ? current
+          : (profile?.role === 'tenant' && tenantTenancyId
+            ? contractRows.find((contract) => contract.tenancy_id === tenantTenancyId)?.id || ''
+            : contractRows[0]?.id || '')
+      ));
     } catch (error) {
       toast.error(error.message || 'Unable to load tenancy agreements');
     } finally {
       setLoading(false);
     }
-  }, [api, profile?.role]);
+  }, [api, profile?.role, tenantTenancyId]);
 
   useEffect(() => { load(); }, [load]);
 
   const selectedContract = contracts.find((contract) => contract.id === selectedContractId) || null;
 
   useEffect(() => {
-    if (selectedContract) setDraftText(selectedContract.draft_text || selectedContract.raw_text || '');
+    if (selectedContract) {
+      setDraftText(selectedContract.draft_text || selectedContract.raw_text || selectedContract.issued_content?.text || '');
+      setPreviewing(false);
+    }
   }, [selectedContract]);
+
+  const eligibleTenancies = tenancies.filter((tenancy) => (
+    tenancy.status === 'active'
+    && (!tenancy.end_date || tenancy.end_date >= new Date().toISOString().slice(0, 10))
+  ));
+  const issuedText = selectedContract?.issued_content?.text || selectedContract?.draft_text || selectedContract?.raw_text || '';
+  const ownSignature = selectedContract?.signatures?.find((signature) => signature.signer_id === profile?.id && signature.signer_role === 'tenant');
+  const pendingSignatures = (selectedContract?.signatures || []).filter((signature) => signature.signer_role === 'tenant' && signature.status === 'pending');
 
   async function generate() {
     if (!tenancyId) {
@@ -1345,7 +1636,7 @@ function AgreementWorkflow({ api, profile, properties }) {
         method: 'POST',
         body: JSON.stringify({ tenancy_id: tenancyId }),
       });
-      toast.success('Agreement draft generated');
+      toast.success('Agreement draft created');
       setSelectedContractId(result.contract.id);
       await load();
     } catch (error) {
@@ -1363,20 +1654,30 @@ function AgreementWorkflow({ api, profile, properties }) {
     setSaving(true);
     try {
       const body = action === 'draft'
-        ? { draft_text: draftText, status: 'landlord_review', change_reason: 'Landlord reviewed agreement' }
+        ? { draft_text: draftText, change_reason: 'Landlord saved agreement draft' }
+        : action === 'review'
+          ? { draft_text: draftText, status: 'landlord_review', change_reason: 'Landlord marked agreement ready for issue' }
         : action === 'issue'
           ? { action: 'issue' }
           : action === 'cancel'
             ? { action: 'cancel' }
-            : action === 'supersede'
-              ? { action: 'supersede' }
+            : action === 'revise'
+              ? { action: 'revise', draft_text: draftText }
           : action === 'tenant_sign'
             ? { action: 'tenant_sign', signature_name: signatureName, signature_consent: signatureConsent }
+            : action === 'tenant_decline'
+              ? { action: 'tenant_decline', decline_reason: declineReason }
             : { action: 'landlord_countersign', signature_name: signatureName, signature_consent: signatureConsent };
-      await api(`contracts/${selectedContract.id}`, { method: 'PATCH', body: JSON.stringify(body) });
-      toast.success(action === 'draft' ? 'Draft updated' : action === 'issue' ? 'Agreement issued' : action === 'tenant_sign' ? 'Agreement signed' : 'Agreement countersigned');
+      const result = await api(`contracts/${selectedContract.id}`, { method: 'PATCH', body: JSON.stringify(body) });
+      toast.success(action === 'draft' ? 'Draft saved' : action === 'review' ? 'Agreement marked ready for review' : action === 'issue' ? 'Agreement issued'
+        : action === 'tenant_sign' ? 'Agreement signed'
+          : action === 'tenant_decline' ? 'Agreement declined'
+            : action === 'revise' ? 'A new editable version was created'
+              : action === 'cancel' ? 'Agreement cancelled' : 'Agreement countersigned');
       setSignatureConsent(false);
       setSignatureName('');
+      setDeclineReason('');
+      if (action === 'revise' && result.contract?.id) setSelectedContractId(result.contract.id);
       await load();
     } catch (error) {
       toast.error(error.message);
@@ -1392,7 +1693,10 @@ function AgreementWorkflow({ api, profile, properties }) {
       toast.error('Allow pop-ups to print the agreement');
       return;
     }
-    printWindow.document.write(`<html><head><title>Tenancy Agreement</title></head><body><pre style="white-space:pre-wrap;font-family:Arial, sans-serif">${(draftText || '').replace(/[&<>]/g, (character) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[character]))}</pre></body></html>`);
+    const text = profile?.role === 'tenant' || !['draft', 'landlord_review'].includes(selectedContract.status)
+      ? issuedText
+      : draftText;
+    printWindow.document.write(`<html><head><title>Tenancy Agreement</title></head><body><pre style="white-space:pre-wrap;font-family:Arial, sans-serif">${text.replace(/[&<>]/g, (character) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[character]))}</pre></body></html>`);
     printWindow.document.close();
     printWindow.focus();
     printWindow.print();
@@ -1402,13 +1706,13 @@ function AgreementWorkflow({ api, profile, properties }) {
     <Card>
       <CardHeader>
         <CardTitle>Tenancy agreement workflow</CardTitle>
-        <CardDescription>Draft, review, issue, sign and countersign a version-preserved agreement.</CardDescription>
+        <CardDescription>Prepare, preview, issue and sign a version-preserved agreement. Templates are editable starting points, not legal advice or a guarantee of legal compliance.</CardDescription>
       </CardHeader>
       <CardContent className="space-y-4">
         {profile?.role === 'landlord' && (
           <div className="grid gap-3 md:grid-cols-[1fr_auto]">
-            <div><Label>Tenancy</Label><Select value={tenancyId} onValueChange={setTenancyId}><SelectTrigger><SelectValue placeholder="Select a tenancy"/></SelectTrigger><SelectContent>{tenancies.map((tenancy) => <SelectItem key={tenancy.id} value={tenancy.id}>{tenancy.property_label || tenancy.building_label || tenancy.property?.address_line1 || tenancy.building?.name || tenancy.id}</SelectItem>)}</SelectContent></Select></div>
-            <div className="flex items-end"><Button onClick={generate} disabled={saving || !tenancyId} className="bg-brand-500 hover:bg-brand-600 text-white">Generate draft</Button></div>
+            <div><Label>Eligible active tenancy</Label><Select value={tenancyId} onValueChange={setTenancyId}><SelectTrigger><SelectValue placeholder="Select a tenancy"/></SelectTrigger><SelectContent>{eligibleTenancies.map((tenancy) => <SelectItem key={tenancy.id} value={tenancy.id}>{tenancy.property_label || tenancy.building_label || tenancy.property?.address_line1 || tenancy.building?.name || tenancy.id}{tenancy.rooms?.length ? ` · ${tenancy.rooms.map((room) => room.name).join(', ')}` : ''}</SelectItem>)}</SelectContent></Select></div>
+            <div className="flex items-end"><Button onClick={generate} disabled={saving || !tenancyId} className="bg-brand-500 hover:bg-brand-600 text-white">Create agreement draft</Button></div>
           </div>
         )}
         {loading ? <div className="py-8 text-center text-slate-500"><Loader2 className="mr-2 inline h-4 w-4 animate-spin"/>Loading agreements...</div>
@@ -1418,50 +1722,96 @@ function AgreementWorkflow({ api, profile, properties }) {
               <div className="space-y-2">{contracts.map((contract) => (
                 <button key={contract.id} type="button" onClick={() => setSelectedContractId(contract.id)} className={`w-full rounded-lg border p-3 text-left ${selectedContractId === contract.id ? 'border-brand-500 bg-brand-50' : ''}`}>
                   <div className="text-sm font-semibold">Agreement v{contract.version || 1}</div>
-                  <div className="mt-1 text-xs text-slate-500">{contract.status}</div>
+                  <div className="mt-1 text-xs text-slate-500">{contract.status.replace(/_/g, ' ')}</div>
+                  <div className="mt-1 text-xs text-slate-500">{contract.issued_at ? `Issued ${new Date(contract.issued_at).toLocaleDateString()}` : 'Not issued'}</div>
                 </button>
               ))}</div>
               {selectedContract ? (
                 <div className="space-y-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <Badge variant="outline">{selectedContract.status}</Badge>
-                    <Button size="sm" variant="outline" onClick={printAgreement}>Print / download text</Button>
+                    <Badge variant="outline">{selectedContract.status.replace(/_/g, ' ')}</Badge>
+                    <Button size="sm" variant="outline" onClick={() => setPreviewing((current) => !current)}>{previewing ? 'Return to editor' : 'Preview agreement'}</Button>
+                    <Button size="sm" variant="outline" onClick={printAgreement}>Print / download agreement</Button>
                     {selectedContract.signed_file_url && (
                       <a href={selectedContract.signed_file_url} target="_blank" rel="noreferrer">
                         <Button size="sm" variant="outline" type="button">Download signed PDF</Button>
                       </a>
                     )}
                   </div>
-                  {profile?.role === 'landlord' && ['draft', 'landlord_review', 'issued'].includes(selectedContract.status) ? (
-                    <div><Label>Agreement text</Label><Textarea rows={16} value={draftText} onChange={(event) => setDraftText(event.target.value)} /></div>
-                  ) : <pre className="max-h-[420px] overflow-auto whitespace-pre-wrap rounded border bg-slate-50 p-4 text-sm">{draftText}</pre>}
-                  {profile?.role === 'landlord' && ['draft', 'landlord_review'].includes(selectedContract.status) && (
-                    <div className="flex gap-2"><Button size="sm" variant="outline" onClick={() => updateContract('draft')} disabled={saving}>Save review</Button><Button size="sm" onClick={() => updateContract('issue')} disabled={saving}>Issue to tenant</Button></div>
-                  )}
-                  {profile?.role === 'landlord' && !['cancelled', 'superseded', 'countersigned'].includes(selectedContract.status) && (
-                    <div className="flex flex-wrap gap-2">
-                      <Button size="sm" variant="destructive" onClick={() => updateContract('cancel')} disabled={saving}>Cancel agreement</Button>
-                      {['issued', 'tenant_signed'].includes(selectedContract.status) && (
-                        <Button size="sm" variant="outline" onClick={() => updateContract('supersede')} disabled={saving}>Supersede agreement</Button>
-                      )}
+                  {profile?.role === 'landlord' && ['draft', 'landlord_review'].includes(selectedContract.status) && !previewing ? (
+                    <div><Label>Editable agreement draft</Label><Textarea rows={18} value={draftText} onChange={(event) => setDraftText(event.target.value)} /></div>
+                  ) : (
+                    <div className="space-y-2">
+                      {previewing && <p className="text-xs font-medium text-slate-500">Preview — {selectedContract.issued_at ? 'issued content' : 'current draft'}</p>}
+                      <pre className="max-h-[520px] overflow-auto whitespace-pre-wrap rounded border bg-slate-50 p-4 text-sm">{profile?.role === 'tenant' || !['draft', 'landlord_review'].includes(selectedContract.status) ? issuedText : draftText}</pre>
                     </div>
                   )}
-                  {profile?.role === 'tenant' && selectedContract.status === 'issued' && (
+                  {profile?.role === 'landlord' && ['draft', 'landlord_review'].includes(selectedContract.status) && (
+                    <div className="flex flex-wrap gap-2"><Button size="sm" variant="outline" onClick={() => updateContract('draft')} disabled={saving}>Save draft</Button><Button size="sm" variant="outline" onClick={() => updateContract('review')} disabled={saving}>Mark ready for issue</Button><Button size="sm" onClick={() => updateContract('issue')} disabled={saving}>Issue to occupants</Button></div>
+                  )}
+                  {profile?.role === 'landlord' && ['issued', 'partially_signed', 'tenant_signed', 'declined'].includes(selectedContract.status) && (
+                    <div className="rounded border p-3">
+                      <div className="font-medium text-sm">Signing progress</div>
+                      <div className="mt-2 space-y-1 text-sm">
+                        {(selectedContract.signatures || []).map((signature) => (
+                          <div key={signature.id} className="flex flex-wrap justify-between gap-2">
+                            <span>{signature.signer_role === 'landlord' ? 'Landlord' : 'Tenant'}{signature.signature_name ? `: ${signature.signature_name}` : ''}</span>
+                            <span>{signature.status.replace(/_/g, ' ')}{signature.signed_at ? ` · ${new Date(signature.signed_at).toLocaleString()}` : ''}</span>
+                          </div>
+                        ))}
+                        {pendingSignatures.length > 0 && <p className="mt-2 text-xs text-amber-700">{pendingSignatures.length} tenant signature(s) outstanding.</p>}
+                      </div>
+                    </div>
+                  )}
+                  {profile?.role === 'landlord' && !['cancelled', 'superseded', 'countersigned', 'draft', 'landlord_review'].includes(selectedContract.status) && (
+                    <div className="flex flex-wrap gap-2">
+                      {selectedContract.status === 'tenant_signed' && (
+                        <div className="w-full space-y-3 rounded border p-3">
+                          <p className="text-sm">All required tenant signatures are complete. Countersign to complete and lock this agreement.</p>
+                          <div><Label>Landlord countersignature name</Label><Input value={signatureName} onChange={(event) => setSignatureName(event.target.value)} /></div>
+                          <label className="flex items-start gap-2 text-sm"><input type="checkbox" checked={signatureConsent} onChange={(event) => setSignatureConsent(event.target.checked)} /><span>I confirm this landlord countersignature and consent to the electronic record.</span></label>
+                          <Button onClick={() => updateContract('landlord_countersign')} disabled={saving || !signatureName || !signatureConsent}>Countersign agreement</Button>
+                        </div>
+                      )}
+                      {selectedContract.status !== 'countersigned' && <Button size="sm" variant="outline" onClick={() => updateContract('revise')} disabled={saving}>Create revised version</Button>}
+                      {!['declined', 'countersigned'].includes(selectedContract.status) && <Button size="sm" variant="destructive" onClick={() => updateContract('cancel')} disabled={saving}>Cancel agreement</Button>}
+                    </div>
+                  )}
+                  {profile?.role === 'tenant' && ['issued', 'partially_signed'].includes(selectedContract.status) && ownSignature?.status === 'pending' && (
                     <div className="space-y-3 rounded border p-3">
                       <p className="text-xs text-slate-600">By typing your name and continuing, you consent to an electronic record of this tenancy agreement. This is not a third-party e-sign provider certificate.</p>
+                      <p className="text-xs font-semibold">Review the complete agreement above before deciding.</p>
                       <div><Label>Typed signature name</Label><Input value={signatureName} onChange={(event) => setSignatureName(event.target.value)} /></div>
                       <label className="flex items-start gap-2 text-sm"><input type="checkbox" checked={signatureConsent} onChange={(event) => setSignatureConsent(event.target.checked)} /><span>I have reviewed the agreement and consent to signing electronically.</span></label>
                       <Button onClick={() => updateContract('tenant_sign')} disabled={saving || !signatureName || !signatureConsent}>Sign agreement</Button>
+                      <div><Label>Reason for declining</Label><Textarea rows={3} value={declineReason} onChange={(event) => setDeclineReason(event.target.value)} maxLength={2000}/></div>
+                      <Button variant="outline" onClick={() => updateContract('tenant_decline')} disabled={saving || !declineReason.trim()}>Decline agreement</Button>
                     </div>
                   )}
-                  {profile?.role === 'landlord' && selectedContract.status === 'tenant_signed' && (
-                    <div className="space-y-3 rounded border p-3">
-                      <div><Label>Landlord countersignature name</Label><Input value={signatureName} onChange={(event) => setSignatureName(event.target.value)} /></div>
-                      <label className="flex items-start gap-2 text-sm"><input type="checkbox" checked={signatureConsent} onChange={(event) => setSignatureConsent(event.target.checked)} /><span>I confirm this is the landlord countersignature.</span></label>
-                      <Button onClick={() => updateContract('landlord_countersign')} disabled={saving || !signatureName || !signatureConsent}>Countersign agreement</Button>
-                    </div>
+                  {profile?.role === 'tenant' && ownSignature && (
+                    <p className="rounded border bg-slate-50 p-3 text-sm">Your response: <strong>{ownSignature.status}</strong>
+                      {ownSignature.signed_at ? ` · ${new Date(ownSignature.signed_at).toLocaleString()}` : ''}
+                      {ownSignature.decline_reason ? ` · ${ownSignature.decline_reason}` : ''}
+                    </p>
                   )}
-                  {selectedContract.status === 'countersigned' && <Badge className="bg-emerald-100 text-emerald-700">Fully countersigned</Badge>}
+                  {selectedContract.status === 'countersigned' && <Badge className="bg-emerald-100 text-emerald-700">Completed — both parties can download the signed PDF</Badge>}
+                  {selectedContract.status === 'declined' && <p className="rounded border border-amber-300 bg-amber-50 p-3 text-sm">This agreement was declined{selectedContract.decline_reason ? `: ${selectedContract.decline_reason}` : ''}. The landlord may prepare and issue a revised version.</p>}
+                  {(selectedContract.versions?.length > 0 || selectedContract.audit_events?.length > 0) && (
+                    <details className="rounded border p-3">
+                      <summary className="cursor-pointer text-sm font-medium">Version and signing history</summary>
+                      <div className="mt-3 space-y-2 text-xs">
+                        {(selectedContract.versions || []).map((version) => (
+                          <div key={version.id} className="border-b pb-2">
+                            <strong>Version {version.version}</strong> · {version.change_reason || (version.issued_at ? 'Issued snapshot' : 'Draft snapshot')} · {new Date(version.created_at).toLocaleString()}
+                            {version.issued_text && <pre className="mt-1 max-h-32 overflow-auto whitespace-pre-wrap">{version.issued_text}</pre>}
+                          </div>
+                        ))}
+                        {(selectedContract.audit_events || []).map((event) => (
+                          <div key={event.id}>{event.event_type.replace(/_/g, ' ')} · {new Date(event.created_at).toLocaleString()}{event.event_data?.reason ? ` · ${event.event_data.reason}` : ''}</div>
+                        ))}
+                      </div>
+                    </details>
+                  )}
                 </div>
               ) : null}
             </div>
@@ -1680,27 +2030,51 @@ function DamageResult({ data }) {
   );
 }
 
-function TenancyDialog({ propertyId, buildingId, onCreated }) {
+function TenancyDialog({ propertyId, buildingId, onCreated, tenancy = null }) {
   const [open, setOpen] = useState(false);
-  const [form, setForm] = useState({ start_date: '', end_date: '', rent_amount: '', rent_frequency: 'monthly', deposit_amount: '' });
+  const [form, setForm] = useState({ start_date: '', end_date: '', rent_amount: '', rent_frequency: 'monthly', deposit_amount: '', tenancy_type: 'fixed' });
   const [tenants, setTenants] = useState([{ first_name: '', last_name: '', email: '', is_lead: true }]);
   const [scope, setScope] = useState(buildingId ? 'flat_unit' : 'standalone');
   const [rooms, setRooms] = useState([]);
   const [roomIds, setRoomIds] = useState([]);
   const [loading, setLoading] = useState(false);
   const [invitationResults, setInvitationResults] = useState([]);
+  const effectivePropertyId = tenancy?.property_id || propertyId;
 
   useEffect(() => {
     if (!open) return;
+    if (tenancy) {
+      setForm({
+        start_date: tenancy.start_date || '',
+        end_date: tenancy.end_date || '',
+        rent_amount: tenancy.rent_amount == null ? '' : String(tenancy.rent_amount),
+        rent_frequency: tenancy.rent_frequency || 'monthly',
+        deposit_amount: tenancy.deposit_amount == null ? '' : String(tenancy.deposit_amount),
+        tenancy_type: tenancy.tenancy_type || 'fixed',
+      });
+      setTenants(tenancy.draft_occupants?.length ? tenancy.draft_occupants : [{ first_name: '', last_name: '', email: '', is_lead: true }]);
+      setScope(tenancy.scope || (buildingId ? 'flat_unit' : 'standalone'));
+      setRoomIds(tenancy.draft_room_ids || []);
+    } else {
+      setForm({ start_date: '', end_date: '', rent_amount: '', rent_frequency: 'monthly', deposit_amount: '', tenancy_type: 'fixed' });
+      setTenants([{ first_name: '', last_name: '', email: '', is_lead: true }]);
+      setScope(buildingId ? 'flat_unit' : 'standalone');
+      setRoomIds([]);
+      setInvitationResults([]);
+    }
+    if (!effectivePropertyId) {
+      setRooms([]);
+      return;
+    }
     (async () => {
       try {
-        const result = await api(`rooms?property_id=${encodeURIComponent(propertyId)}`);
+        const result = await api(`rooms?property_id=${encodeURIComponent(effectivePropertyId)}`);
         setRooms(result.rooms || []);
       } catch (error) {
         toast.error(error.message || 'Unable to load rooms');
       }
     })();
-  }, [open, propertyId]);
+  }, [open, effectivePropertyId, tenancy, buildingId]);
 
   function updateTenant(index, field, value) {
     setTenants((current) => current.map((tenant, tenantIndex) => tenantIndex === index ? { ...tenant, [field]: value } : tenant));
@@ -1710,15 +2084,32 @@ function TenancyDialog({ propertyId, buildingId, onCreated }) {
     setTenants((current) => current.map((tenant, tenantIndex) => ({ ...tenant, is_lead: tenantIndex === index })));
   }
 
-  async function submit() {
+  async function submit(status) {
     setLoading(true);
     try {
-      const result = await api('tenancies', { method: 'POST', body: JSON.stringify({ ...form, tenants, scope, room_ids: scope === 'room' ? roomIds : [], property_id: scope === 'building' ? null : propertyId, building_id: scope === 'building' || scope === 'flat_unit' ? buildingId : null, rent_amount: parseFloat(form.rent_amount)||null, deposit_amount: parseFloat(form.deposit_amount)||null }) });
+      const payload = {
+        ...form,
+        status,
+        tenants,
+        scope,
+        room_ids: scope === 'room' ? roomIds : [],
+        property_id: scope === 'building' ? null : effectivePropertyId,
+        building_id: scope === 'building' || scope === 'flat_unit' ? (tenancy?.building_id || buildingId) : null,
+        rent_amount: form.rent_amount === '' ? null : Number(form.rent_amount),
+        deposit_amount: form.deposit_amount === '' ? null : Number(form.deposit_amount),
+      };
+      const result = tenancy
+        ? await api(`tenancies/${tenancy.id}`, { method: 'PATCH', body: JSON.stringify(payload) })
+        : await api('tenancies', { method: 'POST', body: JSON.stringify(payload) });
+      if (status === 'draft') {
+        toast.success(tenancy ? 'Draft tenancy saved' : 'Tenancy saved as a draft');
+        setOpen(false);
+        onCreated();
+        return;
+      }
       toast.success('Tenancy and invitations created');
       setInvitationResults(result.invitations || []);
-      if (result.warning) {
-        toast.error(result.warning);
-      }
+      if (result.warning) toast.error(result.warning);
       onCreated();
     } catch (e) {
       toast.error(e.message);
@@ -1728,9 +2119,10 @@ function TenancyDialog({ propertyId, buildingId, onCreated }) {
   }
   return (
     <Dialog open={open} onOpenChange={setOpen}>
-      <DialogTrigger asChild><Button variant="outline" size="sm"><Plus className="h-3 w-3 mr-1"/>Invite tenant</Button></DialogTrigger>
+      <DialogTrigger asChild><Button variant="outline" size="sm"><Plus className="h-3 w-3 mr-1"/>{tenancy ? 'Edit draft' : 'New tenancy'}</Button></DialogTrigger>
       <DialogContent>
-        <DialogHeader><DialogTitle>New tenancy</DialogTitle></DialogHeader>
+        <DialogHeader><DialogTitle>{tenancy ? 'Edit draft tenancy' : 'New tenancy'}</DialogTitle></DialogHeader>
+        {tenancy && <p className="text-sm text-slate-600">This draft is private to you. Tenants receive no access or invitation until you activate it.</p>}
         <div className="space-y-3">
           <div className="space-y-3">
             <div className="flex items-center justify-between">
@@ -1756,10 +2148,10 @@ function TenancyDialog({ propertyId, buildingId, onCreated }) {
             <Select value={scope} onValueChange={setScope}>
               <SelectTrigger><SelectValue /></SelectTrigger>
               <SelectContent>
-                {!buildingId && <SelectItem value="standalone">Standalone property</SelectItem>}
-                {buildingId && <SelectItem value="flat_unit">Individual flat/unit</SelectItem>}
+                {!buildingId && effectivePropertyId && <SelectItem value="standalone">Standalone property</SelectItem>}
+                {buildingId && effectivePropertyId && <SelectItem value="flat_unit">Individual flat/unit</SelectItem>}
                 {buildingId && <SelectItem value="building">Whole building</SelectItem>}
-                <SelectItem value="room">Individual room</SelectItem>
+                {effectivePropertyId && <SelectItem value="room">Individual room</SelectItem>}
               </SelectContent>
             </Select>
           </div>
@@ -1788,6 +2180,16 @@ function TenancyDialog({ propertyId, buildingId, onCreated }) {
           <div className="grid grid-cols-2 gap-3">
             <div><Label>Rent (£)</Label><Input type="number" value={form.rent_amount} onChange={(e)=>setForm({...form,rent_amount:e.target.value})}/></div>
             <div><Label>Deposit (£)</Label><Input type="number" value={form.deposit_amount} onChange={(e)=>setForm({...form,deposit_amount:e.target.value})}/></div>
+          </div>
+          <div>
+            <Label>Tenancy type</Label>
+            <Select value={form.tenancy_type} onValueChange={(value) => setForm({ ...form, tenancy_type: value })}>
+              <SelectTrigger><SelectValue /></SelectTrigger>
+              <SelectContent>
+                <SelectItem value="fixed">Fixed term</SelectItem>
+                <SelectItem value="periodic">Periodic</SelectItem>
+              </SelectContent>
+            </Select>
           </div>
         </div>
         {invitationResults.length > 0 && (
@@ -1835,7 +2237,14 @@ function TenancyDialog({ propertyId, buildingId, onCreated }) {
             ))}
           </div>
         )}
-        <DialogFooter><Button onClick={submit} disabled={loading} className="bg-brand-500 hover:bg-brand-600">{loading?<Loader2 className="h-4 w-4 animate-spin"/>:'Create'}</Button></DialogFooter>
+        <DialogFooter>
+          <Button type="button" variant="outline" onClick={() => submit('draft')} disabled={loading}>
+            {loading ? <Loader2 className="h-4 w-4 animate-spin"/> : tenancy ? 'Save draft' : 'Save as draft'}
+          </Button>
+          {!tenancy && <Button type="button" onClick={() => submit('active')} disabled={loading} className="bg-brand-500 hover:bg-brand-600">
+            {loading ? <Loader2 className="h-4 w-4 animate-spin"/> : 'Create & invite'}
+          </Button>}
+        </DialogFooter>
       </DialogContent>
     </Dialog>
   );
@@ -1847,18 +2256,21 @@ function BuildingAndRoomManager({ api, properties, onChanged }) {
   const [buildingForm, setBuildingForm] = useState({ name: '', address_line1: '', city: '', postcode: '', floor_count: '', shared_facilities: '' });
   const [roomForm, setRoomForm] = useState({ property_id: '', name: '', room_type: '', rent_amount: '' });
   const [unitForm, setUnitForm] = useState({ building_id: '', unit_name: '', address_line1: '', bedrooms: '', bathrooms: '', floor_count: '' });
-  const [communalForm, setCommunalForm] = useState({ building_id: '', name: '', area_type: '', description: '' });
+  const [communalAreas, setCommunalAreas] = useState([]);
+  const [communalForm, setCommunalForm] = useState({ scope: 'building', building_id: '', property_id: '', name: '', area_type: '', description: '' });
   const [loading, setLoading] = useState(true);
 
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      const [buildingResult, roomResult] = await Promise.all([
+      const [buildingResult, roomResult, communalResult] = await Promise.all([
         api('buildings'),
         api('rooms'),
+        api('communal-areas'),
       ]);
       setBuildings(buildingResult.buildings || []);
       setRooms(roomResult.rooms || []);
+      setCommunalAreas(communalResult.communal_areas || []);
     } catch (error) {
       toast.error(error.message || 'Unable to load building and room configuration');
     } finally {
@@ -1957,17 +2369,25 @@ function BuildingAndRoomManager({ api, properties, onChanged }) {
   }
 
   async function createCommunalArea() {
-    if (!communalForm.building_id || !communalForm.name) {
-      toast.error('Building and communal area name are required');
+    const parentId = communalForm.scope === 'building' ? communalForm.building_id : communalForm.property_id;
+    if (!parentId || !communalForm.name.trim()) {
+      toast.error('Choose a parent and enter a communal area name');
       return;
     }
     try {
       await api('communal-areas', {
         method: 'POST',
-        body: JSON.stringify(communalForm),
+        body: JSON.stringify({
+          name: communalForm.name.trim(),
+          area_type: communalForm.area_type,
+          description: communalForm.description,
+          ...(communalForm.scope === 'building'
+            ? { building_id: communalForm.building_id }
+            : { property_id: communalForm.property_id }),
+        }),
       });
       toast.success('Communal area created');
-      setCommunalForm({ building_id: '', name: '', area_type: '', description: '' });
+      setCommunalForm({ scope: 'building', building_id: '', property_id: '', name: '', area_type: '', description: '' });
       load();
     } catch (error) {
       toast.error(error.message);
@@ -2010,6 +2430,28 @@ function BuildingAndRoomManager({ api, properties, onChanged }) {
     }
   }
 
+  async function editRoom(room) {
+    const name = window.prompt('Room name', room.name || '');
+    if (name === null) return;
+    const roomType = window.prompt('Room type', room.room_type || '');
+    if (roomType === null) return;
+    if (!name.trim()) {
+      toast.error('Room name is required');
+      return;
+    }
+    try {
+      await api(`rooms/${room.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ name: name.trim(), room_type: roomType.trim() || null }),
+      });
+      toast.success('Room updated');
+      load();
+      onChanged();
+    } catch (error) {
+      toast.error(error.message);
+    }
+  }
+
   return (
     <div className="space-y-6">
       <Card>
@@ -2028,15 +2470,38 @@ function BuildingAndRoomManager({ api, properties, onChanged }) {
         <Card>
           <CardHeader><CardTitle>Buildings</CardTitle><CardDescription>Edit or archive buildings after active tenancies are ended.</CardDescription></CardHeader>
           <CardContent className="space-y-2">
-            {buildings.map((building) => (
-              <div key={building.id} className="flex flex-wrap items-center justify-between gap-2 rounded border p-3 text-sm">
-                <div><strong>{building.name || building.address_line1}</strong>{building.address_line1 ? ` · ${building.address_line1}` : ''}</div>
-                <div className="flex gap-2">
-                  <Button size="sm" variant="outline" onClick={() => editBuilding(building)}>Edit</Button>
-                  <Button size="sm" variant="destructive" onClick={() => archiveBuilding(building)}>Archive</Button>
+            {buildings.map((building) => {
+              const units = properties.filter((property) => property.building_id === building.id);
+              const areas = communalAreas.filter((area) => area.building_id === building.id);
+              return (
+                <div key={building.id} className="rounded border p-3 text-sm">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div><strong>{building.name || building.address_line1}</strong>{building.address_line1 ? ` · ${building.address_line1}` : ''}</div>
+                    <div className="flex gap-2">
+                      <Button size="sm" variant="outline" onClick={() => editBuilding(building)}>Edit</Button>
+                      <Button size="sm" variant="destructive" onClick={() => archiveBuilding(building)}>Archive</Button>
+                    </div>
+                  </div>
+                  <div className="mt-3 space-y-2 border-l-2 pl-3">
+                    <div className="font-medium">Flats / units ({units.length})</div>
+                    {units.length === 0 ? <p className="text-xs text-slate-500">No active units yet.</p> : units.map((unit) => (
+                      <div key={unit.id} className="flex flex-wrap items-center justify-between gap-2 rounded bg-slate-50 p-2 dark:bg-slate-900">
+                        <div>
+                          <span className="font-medium">{unit.unit_name || unit.name || unit.address_line1}</span>
+                          <span className="ml-2 text-xs text-slate-500">Unit of this building</span>
+                          {hasDuplicateUnitLabel(units, unit.unit_name || unit.name, unit.id) && <div className="text-xs text-amber-700">Duplicate unit label — review records before applying the integrity migration.</div>}
+                        </div>
+                        <PropertyEditDialog property={unit} onSaved={() => { load(); onChanged(); }}/>
+                      </div>
+                    ))}
+                    <div className="font-medium pt-1">Communal areas</div>
+                    {areas.length === 0 ? <p className="text-xs text-slate-500">No communal areas.</p> : areas.map((area) => (
+                      <div key={area.id} className="text-xs text-slate-600 dark:text-slate-300">{area.name}{area.area_type ? ` · ${area.area_type}` : ''}</div>
+                    ))}
+                  </div>
                 </div>
-              </div>
-            ))}
+              );
+            })}
           </CardContent>
         </Card>
       )}
@@ -2055,7 +2520,10 @@ function BuildingAndRoomManager({ api, properties, onChanged }) {
       <Card>
         <CardHeader><CardTitle>Add communal area</CardTitle><CardDescription>Create shared building or property facilities.</CardDescription></CardHeader>
         <CardContent className="grid gap-3 md:grid-cols-2">
-          <div><Label>Building</Label><Select value={communalForm.building_id} onValueChange={(value) => setCommunalForm({ ...communalForm, building_id: value })}><SelectTrigger><SelectValue placeholder="Select building"/></SelectTrigger><SelectContent>{buildings.map((building) => <SelectItem key={building.id} value={building.id}>{building.name || building.address_line1}</SelectItem>)}</SelectContent></Select></div>
+          <div><Label>Area belongs to</Label><Select value={communalForm.scope} onValueChange={(scope) => setCommunalForm({ ...communalForm, scope, building_id: '', property_id: '' })}><SelectTrigger><SelectValue/></SelectTrigger><SelectContent><SelectItem value="building">Building</SelectItem><SelectItem value="property">Standalone property</SelectItem></SelectContent></Select></div>
+          {communalForm.scope === 'building'
+            ? <div><Label>Building</Label><Select value={communalForm.building_id} onValueChange={(value) => setCommunalForm({ ...communalForm, building_id: value })}><SelectTrigger><SelectValue placeholder="Select building"/></SelectTrigger><SelectContent>{buildings.map((building) => <SelectItem key={building.id} value={building.id}>{building.name || building.address_line1}</SelectItem>)}</SelectContent></Select></div>
+            : <div><Label>Standalone property</Label><Select value={communalForm.property_id} onValueChange={(value) => setCommunalForm({ ...communalForm, property_id: value })}><SelectTrigger><SelectValue placeholder="Select property"/></SelectTrigger><SelectContent>{properties.filter((property) => !property.building_id).map((property) => <SelectItem key={property.id} value={property.id}>{property.name || property.address_line1}</SelectItem>)}</SelectContent></Select></div>}
           <div><Label>Area name</Label><Input value={communalForm.name} onChange={(event) => setCommunalForm({ ...communalForm, name: event.target.value })} placeholder="Laundry room"/></div>
           <div><Label>Area type</Label><Input value={communalForm.area_type} onChange={(event) => setCommunalForm({ ...communalForm, area_type: event.target.value })} placeholder="Laundry, garden, gym"/></div>
           <div><Label>Description</Label><Input value={communalForm.description} onChange={(event) => setCommunalForm({ ...communalForm, description: event.target.value })}/></div>
@@ -2066,7 +2534,7 @@ function BuildingAndRoomManager({ api, properties, onChanged }) {
         <CardHeader><CardTitle>Rooms</CardTitle><CardDescription>Add lettable rooms to a standalone property or building unit.</CardDescription></CardHeader>
         <CardContent className="space-y-4">
           <div className="grid gap-3 md:grid-cols-4">
-            <div><Label>Property/unit</Label><Select value={roomForm.property_id} onValueChange={(value) => setRoomForm({ ...roomForm, property_id: value })}><SelectTrigger><SelectValue placeholder="Select"/></SelectTrigger><SelectContent>{properties.map((property) => <SelectItem key={property.id} value={property.id}>{property.name || property.address_line1}</SelectItem>)}</SelectContent></Select></div>
+            <div><Label>Property/unit</Label><Select value={roomForm.property_id} onValueChange={(value) => setRoomForm({ ...roomForm, property_id: value })}><SelectTrigger><SelectValue placeholder="Select"/></SelectTrigger><SelectContent>{properties.map((property) => <SelectItem key={property.id} value={property.id}>{property.building?.name ? `${property.building.name} · ` : ''}{property.unit_name || property.name || property.address_line1}</SelectItem>)}</SelectContent></Select></div>
             <div><Label>Room name</Label><Input value={roomForm.name} onChange={(event) => setRoomForm({ ...roomForm, name: event.target.value })}/></div>
             <div><Label>Room type</Label><Input value={roomForm.room_type} onChange={(event) => setRoomForm({ ...roomForm, room_type: event.target.value })} placeholder="Double, ensuite"/></div>
             <div><Label>Rent (£)</Label><Input type="number" min="0" value={roomForm.rent_amount} onChange={(event) => setRoomForm({ ...roomForm, rent_amount: event.target.value })}/></div>
@@ -2075,8 +2543,8 @@ function BuildingAndRoomManager({ api, properties, onChanged }) {
           {loading ? <div className="text-sm text-slate-500">Loading rooms...</div> : rooms.length === 0 ? <p className="text-sm text-slate-500">No rooms configured.</p> : (
             <div className="space-y-2">{rooms.map((room) => (
               <div key={room.id} className="flex items-center justify-between rounded border p-3 text-sm">
-                <div><strong>{room.name}</strong>{room.room_type ? ` · ${room.room_type}` : ''} · {room.status}</div>
-                <Button size="sm" variant="outline" onClick={() => archiveRoom(room.id)}><Trash2 className="mr-1 h-3 w-3"/>Archive</Button>
+                <div><strong>{room.name}</strong>{room.room_type ? ` · ${room.room_type}` : ''} · {room.status}<div className="text-xs text-slate-500">{properties.find((property) => property.id === room.property_id)?.unit_name || properties.find((property) => property.id === room.property_id)?.name || 'Property'}</div></div>
+                <div className="flex gap-2"><Button size="sm" variant="outline" onClick={() => editRoom(room)}>Edit</Button><Button size="sm" variant="outline" onClick={() => archiveRoom(room.id)}><Trash2 className="mr-1 h-3 w-3"/>Archive</Button></div>
               </div>
             ))}</div>
           )}
@@ -2153,7 +2621,33 @@ function RemovePropertyDialog({ properties, onRemoved }) {
   );
 }
 
-function NotificationsTab({ api }) {
+const navigableNotificationTypes = new Set([
+  'message_received',
+  'payment_evidence_submitted',
+  'payment_status_updated',
+  'deposit_transaction_recorded',
+  'maintenance_request_created',
+  'maintenance_status_updated',
+  'document_submitted',
+  'document_shared',
+  'document_replacement_submitted',
+  'document_review_updated',
+  'inventory_shared',
+  'inventory_acknowledged',
+  'agreement_issued',
+  'agreement_tenant_signed',
+  'agreement_declined',
+  'agreement_countersigned',
+  'agreement_completed',
+  'inspection_scheduled',
+  'tenant_invitation_created',
+  'tenant_invitation_accepted',
+  'application_status_updated',
+  'property_archived',
+  'compliance_expiry_reminder',
+]);
+
+function NotificationsTab({ api, onNavigate, role }) {
   const [notifications, setNotifications] = useState([]);
   const [loading, setLoading] = useState(true);
   const load = useCallback(async () => {
@@ -2176,20 +2670,67 @@ function NotificationsTab({ api }) {
         }, () => load())
         .subscribe();
     })();
+    const timer = setInterval(load, 30000);
     return () => {
+      clearInterval(timer);
       if (channel) supabase.removeChannel(channel);
     };
   }, [load]);
   async function markRead(notificationId, read) {
-    await api(`notifications/${notificationId}`, { method: 'PATCH', body: JSON.stringify({ read }) });
-    load();
+    try {
+      await api(`notifications/${notificationId}`, { method: 'PATCH', body: JSON.stringify({ read }) });
+      await load();
+    } catch (error) {
+      toast.error(error.message || 'Unable to update notification');
+    }
+  }
+  async function openNotification(item) {
+    const section = item.data?.section;
+    const tabByType = {
+      message_received: 'chat',
+      payment_evidence_submitted: 'rent-ledger',
+      payment_status_updated: 'rent-ledger',
+      deposit_transaction_recorded: 'rent-ledger',
+      maintenance_request_created: 'maintenance',
+      maintenance_status_updated: 'maintenance',
+      document_submitted: 'documents',
+      document_shared: 'documents',
+      document_replacement_submitted: 'documents',
+      document_review_updated: 'documents',
+      inventory_shared: role === 'tenant' ? 'tenant-inventory' : 'inventory',
+      inventory_acknowledged: role === 'landlord' ? 'inventory' : 'tenant-inventory',
+      agreement_issued: role === 'tenant' ? 'tenant-tenancy' : 'contract',
+      agreement_tenant_signed: role === 'landlord' ? 'contract' : 'tenant-tenancy',
+      agreement_declined: role === 'landlord' ? 'contract' : 'tenant-tenancy',
+      agreement_countersigned: role === 'tenant' ? 'tenant-tenancy' : 'contract',
+      agreement_completed: role === 'tenant' ? 'tenant-tenancy' : 'contract',
+      inspection_scheduled: 'properties',
+      tenant_invitation_created: 'tenancies',
+      tenant_invitation_accepted: role === 'landlord' ? 'tenancies' : 'tenant-tenancy',
+      application_status_updated: role === 'landlord' ? 'applications' : 'properties',
+      property_archived: 'properties',
+      compliance_expiry_reminder: 'compliance',
+    };
+    const destination = section === 'chat' ? 'chat' : tabByType[item.type];
+    if (!destination) return;
+    try {
+      if (!item.read_at) {
+        await api(`notifications/${item.id}`, { method: 'PATCH', body: JSON.stringify({ read: true }) });
+        setNotifications((current) => current.map((notification) => notification.id === item.id
+          ? { ...notification, read_at: new Date().toISOString() }
+          : notification));
+      }
+      onNavigate?.(destination, item);
+    } catch (error) {
+      toast.error(error.message || 'Unable to open notification');
+    }
   }
   return <Card><CardHeader><CardTitle className="flex items-center gap-2"><Bell className="h-5 w-5"/>Notifications</CardTitle></CardHeader><CardContent>
-    {loading ? <Loader2 className="h-5 w-5 animate-spin"/> : notifications.length === 0 ? <p className="text-sm text-slate-500">No notifications.</p> : <div className="space-y-2">{notifications.map((item) => <div key={item.id} className={`rounded-lg border p-3 text-sm ${item.read_at ? 'opacity-70' : 'border-brand-300'}`}><div className="font-medium">{item.message}</div><div className="mt-1 flex items-center justify-between text-xs text-slate-500"><span>{item.type}</span><Button size="sm" variant="ghost" onClick={() => markRead(item.id, !item.read_at)}>{item.read_at ? 'Mark unread' : 'Mark read'}</Button></div></div>)}</div>}
+    {loading ? <Loader2 className="h-5 w-5 animate-spin"/> : notifications.length === 0 ? <p className="text-sm text-slate-500">No notifications.</p> : <div className="space-y-2">{notifications.map((item) => <div key={item.id} className={`rounded-lg border p-3 text-sm ${item.read_at ? 'opacity-70' : 'border-brand-300'}`}><div className="font-medium">{item.message}</div><div className="mt-1 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500"><span>{item.type} · {item.sent_at ? new Date(item.sent_at).toLocaleString() : ''}</span><div className="flex gap-1">{navigableNotificationTypes.has(item.type) && <Button size="sm" variant="outline" onClick={() => openNotification(item)}>Open</Button>}<Button size="sm" variant="ghost" onClick={() => markRead(item.id, !item.read_at)}>{item.read_at ? 'Mark unread' : 'Mark read'}</Button></div></div></div>)}</div>}
   </CardContent></Card>;
 }
 
-function PropertyCard({ property, onChanged, loc, profile }) {
+function PropertyCard({ property, onChanged, loc, profile, duplicateUnitLabel = false }) {
   const [detail, setDetail] = useState(null);
   const [invitations, setInvitations] = useState([]);
   const load = useCallback(async () => {
@@ -2211,6 +2752,7 @@ function PropertyCard({ property, onChanged, loc, profile }) {
         <CardDescription>{[property.address_line1, property.city, property.postcode].filter(Boolean).join(' · ')}</CardDescription>
       </CardHeader>
       <CardContent className="space-y-3">
+        {duplicateUnitLabel && <p className="text-xs text-amber-700">Duplicate unit label in this building. Review which record to keep; records are not automatically merged.</p>}
         <div className="flex flex-wrap gap-2 text-xs">
           <Badge variant="outline">{detail?.tenancies?.length || 0} tenancies</Badge>
           <Badge variant="outline">{detail?.inventories?.length || 0} inventories</Badge>
@@ -2615,70 +3157,303 @@ function IssuesTab({ properties, profile }) {
   );
 }
 
-function TenantPersonalDashboard({ api }) {
+function LandlordOverview({ portfolio, properties, buildings, activity, notifications, conversations, onOpenTenancies, onOpenMessages, loc }) {
+  const hierarchy = buildPropertyHierarchy(properties, buildings);
+  const managedCount = portfolio.standaloneProperties + portfolio.buildings + portfolio.units;
+  const currentActivity = activity.slice(0, 5);
+  const unreadNotifications = notifications.filter((item) => !item.read_at);
+  const unreadMessages = conversations.reduce((sum, item) => sum + Number(item.unread_count || 0), 0);
+  const recentConversations = conversations.filter((item) => item.latest_message).slice(0, 4);
+  const propertyLabelById = new Map(properties.map((property) => [property.id, property.name || property.unit_name || property.address_line1]));
+
+  return (
+    <div className="space-y-6">
+      <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+        <StatCard icon={Home} label="Standalone properties" value={portfolio.standaloneProperties} color="bg-blue-100 text-brand-600"/>
+        <StatCard icon={Building2} label="Buildings / units" value={`${portfolio.buildings} / ${portfolio.units}`} color="bg-indigo-100 text-indigo-600"/>
+        <StatCard icon={FileText} label="Active tenancies / occupants" value={`${portfolio.activeTenancies} / ${portfolio.activeOccupants}`} color="bg-emerald-100 text-emerald-600"/>
+        <StatCard icon={TrendingUp} label="Estimated monthly rent" value={portfolio.monthlyRentCount ? formatCurrency(portfolio.monthlyRent, loc?.currency || 'GBP', loc?.locale) : '—'} color="bg-cyan-100 text-cyan-600"/>
+      </div>
+      <p className="text-xs text-slate-500">
+        Portfolio: {managedCount} standalone properties, buildings and building units. Monthly rent is estimated from {portfolio.monthlyRentCount} active tenancy term(s) with a recognized frequency. Outstanding rent is not shown because a complete, reliable due schedule is not available.
+      </p>
+
+      <Card>
+        <CardHeader><CardTitle>Portfolio structure</CardTitle><CardDescription>Building units are grouped under their building and are not counted as standalone properties.</CardDescription></CardHeader>
+        <CardContent className="space-y-3">
+          {hierarchy.standaloneProperties.map((property) => (
+            <div key={property.id} className="rounded-lg border p-3 text-sm">
+              <strong>{property.name || property.address_line1}</strong>
+              <span className="ml-2 text-slate-500">{[property.address_line1, property.city, property.postcode].filter(Boolean).join(', ')}</span>
+            </div>
+          ))}
+          {hierarchy.buildings.map((building) => (
+            <div key={building.id} className="rounded-lg border p-3">
+              <div className="font-semibold">{building.name || building.address_line1}</div>
+              <div className="mt-1 text-xs text-slate-500">{[building.address_line1, building.city, building.postcode].filter(Boolean).join(', ') || 'Address not provided'} · {building.units.length} unit(s)</div>
+              {building.units.length ? (
+                <ul className="mt-2 grid gap-1 text-sm sm:grid-cols-2">
+                  {building.units.map((unit) => <li key={unit.id}>{unit.unit_name || unit.name || unit.address_line1 || 'Unit'}</li>)}
+                </ul>
+              ) : <p className="mt-2 text-xs text-slate-500">No units recorded.</p>}
+            </div>
+          ))}
+          {hierarchy.orphanedUnits.map((unit) => (
+            <div key={unit.id} className="rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900">
+              {unit.unit_name || unit.name || unit.address_line1 || 'Unit'} · Parent building unavailable
+            </div>
+          ))}
+          {managedCount === 0 && <p className="py-5 text-center text-sm text-slate-500">No properties or buildings yet. Add your first property from the Properties section.</p>}
+        </CardContent>
+      </Card>
+
+      <div className="grid gap-4 lg:grid-cols-2">
+        <Card>
+          <CardHeader><CardTitle>Needs attention</CardTitle></CardHeader>
+          <CardContent className="space-y-3 text-sm">
+            <div className="flex items-center justify-between"><span>Draft tenancies awaiting activation</span><Badge variant="outline">{portfolio.draftTenancies.length}</Badge></div>
+            {portfolio.draftTenancies.slice(0, 4).map((tenancy) => (
+              <div key={tenancy.id} className="rounded border p-2">
+                <div className="font-medium">{tenancy.property_label || tenancy.building_label || 'Tenancy draft'}</div>
+                <div className="text-xs text-slate-500">{(tenancy.draft_occupants || []).map((occupant) => occupant.name || occupant.email).filter(Boolean).join(', ') || 'Prospective tenants not entered'}</div>
+              </div>
+            ))}
+            <div className="flex items-center justify-between"><span>Open maintenance requests</span><Badge variant="outline">{portfolio.openMaintenance.length}</Badge></div>
+            {portfolio.openMaintenance.slice(0, 4).map((request) => (
+              <div key={request.id} className="flex flex-wrap items-center justify-between gap-2 rounded border p-2 text-xs">
+                <span>{request.title || 'Maintenance request'} · {propertyLabelById.get(request.property_id) || 'Property'}</span>
+                <Badge variant="outline">{request.status || 'open'}</Badge>
+              </div>
+            ))}
+            <div className="flex items-center justify-between"><span>Upcoming inspections</span><Badge variant="outline">{portfolio.upcomingInspections.length}</Badge></div>
+            <div className="flex items-center justify-between"><span>Compliance alerts (due within 60 days or expired)</span><Badge variant="outline">{portfolio.complianceAlerts.length}</Badge></div>
+            <Button size="sm" variant="outline" onClick={onOpenTenancies}>Manage tenancies</Button>
+            <div className="border-t pt-3">
+              <div className="flex items-center justify-between"><span>Unread messages</span><Badge variant="outline">{unreadMessages}</Badge></div>
+              {recentConversations.map((conversation) => <div key={conversation.conversation_key} className="mt-2 rounded border p-2 text-xs">
+                <div className="font-medium">{conversation.counterpart.name} · {conversation.property_label}</div>
+                <div className="truncate text-slate-500">{conversation.latest_message.content}</div>
+              </div>)}
+              {!recentConversations.length && <p className="mt-2 text-xs text-slate-500">No recent messages.</p>}
+              <Button size="sm" variant="outline" className="mt-2" onClick={onOpenMessages}>Open messages</Button>
+            </div>
+          </CardContent>
+        </Card>
+        <Card>
+          <CardHeader><CardTitle>Recent activity and notifications</CardTitle></CardHeader>
+          <CardContent className="space-y-2 text-sm">
+            {currentActivity.map((item) => (
+              <div key={item.id} className="rounded border p-2">
+                <div>{item.details || item.action || 'Portfolio activity'}</div>
+                <div className="text-xs text-slate-500">{item.created_at ? new Date(item.created_at).toLocaleString() : ''}{item.property?.address_line1 ? ` · ${item.property.address_line1}` : ''}</div>
+              </div>
+            ))}
+            {unreadNotifications.slice(0, 4).map((item) => <div key={item.id} className="rounded border border-brand-200 bg-brand-50 p-2">{item.message}</div>)}
+            {!currentActivity.length && !unreadNotifications.length && <p className="py-4 text-slate-500">No recent activity or unread notifications.</p>}
+          </CardContent>
+        </Card>
+      </div>
+      <div className="grid gap-4 lg:grid-cols-2">
+        <Card>
+          <CardHeader><CardTitle>Upcoming inspections</CardTitle></CardHeader>
+          <CardContent className="space-y-2 text-sm">
+            {portfolio.upcomingInspections.slice(0, 5).map((inspection) => <div key={inspection.id} className="rounded border p-2">{inspection.title || 'Property inspection'} · {new Date(inspection.scheduled_at).toLocaleString()} · {inspection.status}</div>)}
+            {!portfolio.upcomingInspections.length && <p className="text-slate-500">No upcoming inspections.</p>}
+          </CardContent>
+        </Card>
+        <Card>
+          <CardHeader><CardTitle>Compliance alerts</CardTitle></CardHeader>
+          <CardContent className="space-y-2 text-sm">
+            {portfolio.complianceAlerts.slice(0, 5).map((item) => <div key={item.id} className="rounded border p-2">{item.type || 'Compliance item'} · expires {item.expiry_date}</div>)}
+            {!portfolio.complianceAlerts.length && <p className="text-slate-500">No compliance items are due within 60 days.</p>}
+          </CardContent>
+        </Card>
+      </div>
+    </div>
+  );
+}
+
+function TenantPersonalDashboard({ api, tenancy, messageConversations, onNavigate }) {
   const [summary, setSummary] = useState(null);
+  const [sharedInventoryCount, setSharedInventoryCount] = useState(0);
+  const [latestPayment, setLatestPayment] = useState(null);
   const [loading, setLoading] = useState(true);
   useEffect(() => {
+    let active = true;
+    if (!tenancy?.id) {
+      setSummary(null);
+      setLoading(false);
+      return () => { active = false; };
+    }
     (async () => {
-      try { const result = await api('tenant/dashboard'); setSummary(result); }
+      setLoading(true);
+      try {
+        const [result, inventoryResult, rentResult] = await Promise.all([
+          api(`tenant/dashboard?tenancy_id=${encodeURIComponent(tenancy.id)}`),
+          api(`tenant/inventories?tenancy_id=${encodeURIComponent(tenancy.id)}`),
+          tenancy.status === 'active'
+            ? api(`rent/ledger?tenancy_id=${encodeURIComponent(tenancy.id)}`)
+            : Promise.resolve({ ledger: [] }),
+        ]);
+        if (active) {
+          setSummary(result);
+          setSharedInventoryCount((inventoryResult.inventories || []).length);
+          setLatestPayment(rentResult.ledger?.[0]?.payment_history?.[0] || null);
+        }
+      }
       catch (error) { toast.error(error.message); }
-      finally { setLoading(false); }
+      finally { if (active) setLoading(false); }
     })();
-  }, [api]);
+    return () => { active = false; };
+  }, [api, tenancy?.id]);
   if (loading) return <div className="flex justify-center py-12"><Loader2 className="h-5 w-5 animate-spin"/></div>;
-  if (!summary?.tenancy) return <Card><CardContent className="py-12 text-center text-slate-500">No active tenancy is linked to this account.</CardContent></Card>;
+  if (!tenancy || !summary?.tenancy) return <Card><CardContent className="py-12 text-center text-slate-500">No tenancy is linked to this account.</CardContent></Card>;
+  const tenancyConversations = (messageConversations || []).filter((item) => item.tenancy_id === tenancy.id);
+  const latestConversation = tenancyConversations.find((item) => item.latest_message);
+  const unreadMessages = tenancyConversations.reduce((sum, item) => sum + Number(item.unread_count || 0), 0);
   return <div className="grid gap-4 md:grid-cols-2">
-    <Card><CardHeader><CardTitle>{summary.tenant.name}</CardTitle><CardDescription>My personal tenancy dashboard</CardDescription></CardHeader><CardContent className="space-y-2 text-sm">
-      <div><strong>Property:</strong> {summary.property?.name || summary.property?.address_line1}</div>
-      <div><strong>Address:</strong> {[summary.property?.address_line1, summary.property?.city, summary.property?.postcode].filter(Boolean).join(', ')}</div>
+    <Card><CardHeader><CardTitle>{tenancy.property?.name || tenancy.property?.unit_name || tenancy.building?.name || 'My tenancy'}</CardTitle><CardDescription>Overview for the selected tenancy</CardDescription></CardHeader><CardContent className="space-y-2 text-sm">
+      {tenancy.property?.photo_urls?.[0] && <img src={tenancy.property.photo_urls[0]} alt="Selected property" className="mb-3 h-44 w-full rounded-lg object-cover"/>}
+      <div><strong>Address:</strong> {[tenancy.property?.address_line1 || tenancy.building?.address_line1, tenancy.property?.city || tenancy.building?.city, tenancy.property?.postcode || tenancy.building?.postcode].filter(Boolean).join(', ') || 'Not provided'}</div>
+      {tenancy.property?.unit_name && <div><strong>Flat/unit:</strong> {tenancy.property.unit_name}</div>}
       {summary.building && <div><strong>Building:</strong> {summary.building.name}</div>}
-      {summary.building_properties?.length > 0 && <div><strong>Units in this building:</strong> {summary.building_properties.map((property) => property.unit_name || property.name || property.address_line1).join(', ')}</div>}
+      {summary.room && <div><strong>Assigned room:</strong> {summary.room.name}</div>}
       <div><strong>Landlord:</strong> {summary.landlord?.name || 'Not provided'}</div>
-      {summary.landlord?.phone && <div><strong>Phone:</strong> {summary.landlord.phone}</div>}
-      {summary.room && <div><strong>Assigned room/unit:</strong> {summary.room.name}</div>}
-      <div><strong>Tenancy:</strong> {summary.tenancy.status || 'active'}</div>
-      <div><strong>Dates:</strong> {summary.tenancy.start_date || 'Not set'} – {summary.tenancy.end_date || 'Open'}</div>
+      {summary.landlord?.phone && <div><strong>Landlord contact:</strong> {summary.landlord.phone}</div>}
+      <div><strong>Tenancy status:</strong> {tenancy.status}</div>
+      <div><strong>Dates:</strong> {tenancy.start_date || 'Not set'} – {tenancy.end_date || 'Open'}</div>
+      {tenancy.rent_amount != null && <div><strong>Rent:</strong> £{tenancy.rent_amount} / {tenancy.rent_frequency || 'monthly'}</div>}
     </CardContent></Card>
     <Card><CardHeader><CardTitle>My activity</CardTitle></CardHeader><CardContent className="space-y-2 text-sm">
-      <div>Unread messages: {summary.unread_messages}</div>
-      <div>Unread notifications: {summary.unread_notifications}</div>
-      <div>Open maintenance requests: {summary.maintenance.length}</div>
-      <div>Upcoming inspections: {summary.inspections.length}</div>
+      <div>Unread messages: {unreadMessages}</div>
+      <div>Unread notifications: {summary.unread_notifications || 0}</div>
+      <div className="rounded border p-2">
+        <div className="font-medium">Recent communication</div>
+        {latestConversation
+          ? <div className="mt-1 text-xs text-slate-500">{latestConversation.counterpart.name} · {latestConversation.latest_message.content} · {new Date(latestConversation.latest_message.created_at).toLocaleString()}</div>
+          : <div className="mt-1 text-xs text-slate-500">No messages in this tenancy yet.</div>}
+      </div>
+      <div>Open maintenance requests: {summary.maintenance?.length || 0}</div>
+      <div>Upcoming inspections: {summary.inspections?.length || 0}</div>
+      <div>Shared inventories: {sharedInventoryCount}</div>
+      <div>
+        Latest recorded payment: {latestPayment
+          ? `£${latestPayment.amount} · ${latestPayment.confirmed ? 'landlord confirmed' : latestPayment.status}`
+          : 'No payment record available'}
+      </div>
+      {summary.inspections?.slice(0, 3).map((inspection) => (
+        <div key={inspection.id} className="rounded border p-2 text-xs">
+          {inspection.title || 'Property inspection'} · {new Date(inspection.scheduled_at).toLocaleString()}
+        </div>
+      ))}
+      {tenancy.rent_amount != null && <p className="text-xs text-slate-500">Rent payment status is available in My Rent. No due figure is shown here unless it can be calculated from verified records.</p>}
+      <div className="flex flex-wrap gap-2 pt-2">
+        <Button size="sm" variant="outline" onClick={() => onNavigate('rent-ledger')}>My Rent</Button>
+        <Button size="sm" variant="outline" onClick={() => onNavigate('maintenance')}>My Maintenance</Button>
+        <Button size="sm" variant="outline" onClick={() => onNavigate('chat', latestConversation)}>Messages</Button>
+        <Button size="sm" variant="outline" onClick={() => onNavigate('notifications')}>Notifications</Button>
+      </div>
     </CardContent></Card>
   </div>;
 }
 
-function TenantTenanciesPanel({ api }) {
-  const [tenancies, setTenancies] = useState([]);
+function TenantPropertyPanel({ api, tenancy }) {
+  const [communalAreas, setCommunalAreas] = useState([]);
   const [loading, setLoading] = useState(true);
-
   useEffect(() => {
     let active = true;
-    api('tenant/tenancies')
-      .then((result) => { if (active) setTenancies(result.tenancies || []); })
-      .catch((error) => { if (active) toast.error(error.message || 'Unable to load your tenancy'); })
+    setLoading(true);
+    if (!tenancy) {
+      setCommunalAreas([]);
+      setLoading(false);
+      return () => { active = false; };
+    }
+    const query = tenancy.scope === 'building' && tenancy.building_id
+      ? `communal-areas?building_id=${encodeURIComponent(tenancy.building_id)}`
+      : tenancy.property_id
+        ? `communal-areas?property_id=${encodeURIComponent(tenancy.property_id)}`
+        : null;
+    if (!query) {
+      setCommunalAreas([]);
+      setLoading(false);
+      return () => { active = false; };
+    }
+    api(query)
+      .then((result) => { if (active) setCommunalAreas(result.communal_areas || []); })
+      .catch((error) => { if (active) toast.error(error.message || 'Unable to load shared property information'); })
       .finally(() => { if (active) setLoading(false); });
     return () => { active = false; };
-  }, [api]);
+  }, [api, tenancy?.id, tenancy?.scope, tenancy?.building_id, tenancy?.property_id]);
 
-  if (loading) return <div className="flex justify-center py-12"><Loader2 className="h-5 w-5 animate-spin"/></div>;
-  if (!tenancies.length) return <Card><CardContent className="py-12 text-center text-slate-500">No active tenancy is linked to this account.</CardContent></Card>;
-  return <div className="space-y-4">{tenancies.map((tenancy) => (
-    <Card key={tenancy.id}>
+  if (!tenancy) return <Card><CardContent className="py-12 text-center text-slate-500">No tenancy is linked to this account.</CardContent></Card>;
+  const property = tenancy.property;
+  const building = tenancy.building;
+  const photos = property?.photo_urls?.length ? property.photo_urls : building?.photo_urls || [];
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle>{property?.name || property?.unit_name || building?.name || 'My Property'}</CardTitle>
+        <CardDescription>{[property?.address_line1 || building?.address_line1, property?.address_line2 || building?.address_line2, property?.city || building?.city, property?.postcode || building?.postcode].filter(Boolean).join(', ') || 'Address not provided'}</CardDescription>
+      </CardHeader>
+      <CardContent className="space-y-4">
+        {photos.length > 0 ? <img src={photos[0]} alt="Property" className="h-56 w-full rounded-xl object-cover"/> : <div className="flex h-40 items-center justify-center rounded-xl bg-slate-100 text-sm text-slate-500">No property photograph is available.</div>}
+        {property?.unit_name && <div className="text-sm"><strong>Flat/unit:</strong> {property.unit_name}</div>}
+        {tenancy.rooms?.length > 0 && <div className="text-sm"><strong>Assigned room:</strong> {tenancy.rooms.filter((room) => !room.ended_at).map((room) => room.name).join(', ') || tenancy.rooms.map((room) => room.name).join(', ')}</div>}
+        <div>
+          <h3 className="font-semibold">Relevant communal areas</h3>
+          {loading ? <Loader2 className="mt-2 h-4 w-4 animate-spin"/> : communalAreas.length
+            ? <ul className="mt-2 list-inside list-disc text-sm">{communalAreas.map((area) => <li key={area.id}>{area.name}{area.area_type ? ` · ${area.area_type}` : ''}</li>)}</ul>
+            : <p className="mt-1 text-sm text-slate-500">No communal areas are recorded for this tenancy.</p>}
+        </div>
+      </CardContent>
+    </Card>
+  );
+}
+
+function TenantTenanciesPanel({ tenancy, onNavigate }) {
+  if (!tenancy) return <Card><CardContent className="py-12 text-center text-slate-500">No tenancy history is linked to this account.</CardContent></Card>;
+  const address = [tenancy.property?.address_line1 || tenancy.building?.address_line1, tenancy.property?.city || tenancy.building?.city, tenancy.property?.postcode || tenancy.building?.postcode].filter(Boolean).join(', ');
+  const agreement = tenancy.agreements?.[0];
+  return (
+    <Card>
       <CardHeader>
         <CardTitle>{tenancy.property?.name || tenancy.property?.unit_name || tenancy.building?.name || 'My tenancy'}</CardTitle>
         <CardDescription>{tenancy.scope?.replaceAll('_', ' ') || 'property'} · {tenancy.status}</CardDescription>
       </CardHeader>
-      <CardContent className="grid gap-2 text-sm sm:grid-cols-2">
-        <div><strong>Address:</strong> {[tenancy.property?.address_line1 || tenancy.building?.address_line1, tenancy.property?.city, tenancy.property?.postcode].filter(Boolean).join(', ') || 'Not provided'}</div>
-        <div><strong>Dates:</strong> {tenancy.start_date || 'Not set'} – {tenancy.end_date || 'Open'}</div>
-        <div><strong>Rent:</strong> {tenancy.rent_amount == null ? 'Not set' : `£${tenancy.rent_amount} / ${tenancy.rent_frequency || 'monthly'}`}</div>
-        <div><strong>Deposit:</strong> {tenancy.deposit_amount == null ? 'Not set' : `£${tenancy.deposit_amount}`}</div>
-        {tenancy.occupant && <div><strong>Occupant:</strong> {[tenancy.occupant.first_name, tenancy.occupant.last_name].filter(Boolean).join(' ') || tenancy.occupant.email}</div>}
-        {tenancy.building && <div><strong>Building:</strong> {tenancy.building.name}</div>}
+      <CardContent className="space-y-4">
+        <div className="grid gap-2 text-sm sm:grid-cols-2">
+          <div><strong>Landlord:</strong> {tenancy.landlord?.name || 'Not provided'}{tenancy.landlord?.phone ? ` · ${tenancy.landlord.phone}` : ''}{tenancy.landlord?.email ? ` · ${tenancy.landlord.email}` : ''}</div>
+          <div><strong>Address:</strong> {address || 'Not provided'}</div>
+          {tenancy.property?.unit_name && <div><strong>Flat/unit:</strong> {tenancy.property.unit_name}</div>}
+          {tenancy.rooms?.length > 0 && <div><strong>Assigned room:</strong> {tenancy.rooms.filter((room) => !room.ended_at).map((room) => room.name).join(', ') || tenancy.rooms.map((room) => room.name).join(', ')}</div>}
+          <div><strong>Tenancy type:</strong> {tenancy.tenancy_type || 'Not provided'}</div>
+          <div><strong>Dates:</strong> {tenancy.start_date || 'Not set'} – {tenancy.end_date || 'Open'}</div>
+          <div><strong>Rent:</strong> {tenancy.rent_amount == null ? 'Not set' : `£${tenancy.rent_amount} / ${tenancy.rent_frequency || 'monthly'}`}</div>
+          <div><strong>Deposit:</strong> {tenancy.deposit_amount == null ? 'Not set' : `£${tenancy.deposit_amount}`}{tenancy.deposit_status ? ` · ${tenancy.deposit_status}` : ''}</div>
+          <div><strong>Agreement:</strong> {agreement?.status || 'Not recorded'}</div>
+        </div>
+        {tenancy.occupants?.length > 0 && (
+          <div>
+            <h3 className="font-semibold">Joint occupants</h3>
+            <div className="mt-2 grid gap-2 sm:grid-cols-2">
+              {tenancy.occupants.map((occupant) => (
+                <div key={occupant.id} className="rounded border p-3 text-sm">
+                  <div className="font-medium">{occupant.name || [occupant.first_name, occupant.last_name].filter(Boolean).join(' ') || 'Tenant'} {occupant.is_lead && <Badge className="ml-1">Lead tenant</Badge>}</div>
+                  <div className="text-slate-500">{occupant.email}</div>
+                  {occupant.phone && <div className="text-slate-500">{occupant.phone}</div>}
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+        <div className="flex flex-wrap gap-2">
+          <Button size="sm" variant="outline" onClick={() => onNavigate('rent-ledger')}>My Rent</Button>
+          {agreement && <Button size="sm" variant="outline" onClick={() => onNavigate('tenant-agreements')}>My Agreement</Button>}
+          <Button size="sm" variant="outline" onClick={() => onNavigate('documents')}>My Documents</Button>
+        </div>
       </CardContent>
     </Card>
-  ))}</div>;
+  );
 }
 
 function InspectionsTab({ api }) {
@@ -2696,19 +3471,79 @@ function InspectionsTab({ api }) {
   </CardContent></Card>;
 }
 
-function RentLedgerTab({ api }) {
+function RentLedgerTab({ api, role, tenancyId }) {
   const [ledger, setLedger] = useState([]);
   const [loading, setLoading] = useState(true);
   useEffect(() => {
+    let active = true;
+    setLoading(true);
     (async () => {
-      try { const result = await api('rent/ledger'); setLedger(result.ledger || []); }
+      if (role === 'tenant' && !tenancyId) {
+        if (active) {
+          setLedger([]);
+          setLoading(false);
+        }
+        return;
+      }
+      try {
+        const path = role === 'tenant' ? `rent/ledger?tenancy_id=${encodeURIComponent(tenancyId)}` : 'rent/ledger';
+        const result = await api(path);
+        if (active) setLedger(result.ledger || []);
+      }
       catch (error) { toast.error(error.message); }
-      finally { setLoading(false); }
+      finally { if (active) setLoading(false); }
     })();
-  }, [api]);
-  return <Card><CardHeader><CardTitle>Rent ledger</CardTitle><CardDescription>Recorded payments are not bank-confirmed until marked approved.</CardDescription></CardHeader><CardContent>
-    {loading ? <Loader2 className="h-5 w-5 animate-spin"/> : ledger.length === 0 ? <p className="text-sm text-slate-500">No tenancy rent records.</p> : <div className="space-y-3">{ledger.map((row) => <div key={row.tenancy_id} className="rounded-lg border p-4 space-y-2"><div className="flex flex-wrap justify-between gap-2"><div><div className="font-semibold">£{row.rent_amount || 0} / {row.rent_frequency}</div><div className="text-xs text-slate-500">Tenancy {row.tenancy_id}</div></div><Badge className={row.arrears ? 'bg-red-100 text-red-700' : 'bg-emerald-100 text-emerald-700'}>{row.arrears ? `Outstanding £${row.outstanding_balance}` : 'No outstanding balance'}</Badge></div><div className="space-y-1">{row.payment_history.length === 0 ? <p className="text-xs text-slate-500">No recorded payments.</p> : row.payment_history.map((payment) => <div key={payment.id} className="grid grid-cols-2 gap-2 rounded border px-3 py-2 text-xs sm:grid-cols-4"><span>£{payment.amount}</span><span>{payment.payment_date || 'No date'}</span><span>{payment.reference || 'No reference'}</span><span className={payment.confirmed ? 'text-emerald-700' : 'text-amber-700'}>{payment.confirmed ? 'Confirmed' : payment.status}</span></div>)}</div></div>)}</div>}
-  </CardContent></Card>;
+    return () => { active = false; };
+  }, [api, role, tenancyId]);
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle>Rent ledger</CardTitle>
+        <CardDescription>Payment records are tenancy-specific. Approval records landlord confirmation, not bank verification.</CardDescription>
+      </CardHeader>
+      <CardContent className="space-y-4">
+        {loading ? <Loader2 className="h-5 w-5 animate-spin"/> : ledger.length === 0 ? <p className="text-sm text-slate-500">No rent records are available for this tenancy.</p> : ledger.map((row) => (
+          <div key={row.tenancy_id} className="space-y-2 rounded-lg border p-4">
+            <div className="font-semibold">£{row.rent_amount || 0} / {row.rent_frequency}</div>
+            <div className="grid gap-2 text-sm sm:grid-cols-3">
+              <div><span className="text-slate-500">Outstanding:</span> £{Number(row.outstanding_balance || 0).toFixed(2)}</div>
+              <div><span className="text-slate-500">Overdue:</span> £{Number(row.overdue_balance || 0).toFixed(2)}</div>
+              <div><span className="text-slate-500">Next due:</span> {row.next_payment_due || 'No upcoming payment'}</div>
+            </div>
+            {row.period_rows?.length > 0 && (
+              <div className="space-y-1">
+                <div className="text-xs font-semibold uppercase tracking-wide text-slate-500">Rent periods</div>
+                {row.period_rows.filter((period) => period.due_date <= new Date().toISOString().slice(0, 10)
+                  || period.due_date === row.next_payment_due).slice(-12).map((period) => (
+                  <div key={period.period} className="grid grid-cols-2 gap-2 rounded border px-3 py-2 text-xs sm:grid-cols-6">
+                    <span>Period {period.period} · {period.rent_frequency}</span>
+                    <span>Due {period.due_date}</span>
+                    <span>Paid £{Number(period.paid).toFixed(2)}</span>
+                    <span>Pending £{Number(period.pending).toFixed(2)}</span>
+                    <span className={period.overdue ? 'text-red-700' : period.status === 'paid' ? 'text-emerald-700' : 'text-amber-700'}>
+                      {period.status}{period.overdue && period.status !== 'overdue' ? ' · overdue' : ''} · £{Number(period.balance).toFixed(2)} outstanding
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+            {row.payment_history.length === 0 ? <p className="text-xs text-slate-500">No recorded payments.</p> : (
+              <div className="space-y-1">
+                {row.payment_history.map((payment) => (
+                  <div key={payment.id} className="grid grid-cols-2 gap-2 rounded border px-3 py-2 text-xs sm:grid-cols-4">
+                    <span>£{payment.amount}</span>
+                    <span>{payment.payment_date || 'No date'}</span>
+                    <span>{payment.reference || 'No reference'}</span>
+                    <span className={payment.confirmed ? 'text-emerald-700' : 'text-amber-700'}>{payment.confirmed ? 'Landlord confirmed' : payment.status}</span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        ))}
+      </CardContent>
+    </Card>
+  );
 }
 
 function LandlordTenanciesTab({ api, properties, onChanged }) {
@@ -2745,11 +3580,24 @@ function LandlordTenanciesTab({ api, properties, onChanged }) {
     }
   }
 
+  async function activateTenancy(tenancy) {
+    if (!window.confirm('Activate this tenancy and create tenant invitations now?')) return;
+    try {
+      const result = await api(`tenancies/${tenancy.id}/activate`, { method: 'POST' });
+      toast.success('Tenancy activated and invitations created');
+      if (result.warning) toast.error(result.warning);
+      await load();
+      onChanged();
+    } catch (error) {
+      toast.error(error.message || 'Unable to activate tenancy');
+    }
+  }
+
   return (
     <Card>
       <CardHeader>
         <CardTitle>Tenancies</CardTitle>
-        <CardDescription>Review current and historical tenancies for your properties.</CardDescription>
+        <CardDescription>Manage drafts, active tenancies, and tenancy history for your properties.</CardDescription>
       </CardHeader>
       <CardContent className="space-y-4">
         {properties.map((property) => (
@@ -2769,23 +3617,54 @@ function LandlordTenanciesTab({ api, properties, onChanged }) {
                 <div className="flex flex-wrap items-start justify-between gap-3">
                   <div>
                     <div className="font-semibold">{tenancy.property_label || tenancy.building_label || 'Building tenancy'}</div>
-                    <div className="text-sm text-slate-600">
-                      {(tenancy.occupants || []).map((occupant) => occupant.email).filter(Boolean).join(', ') || tenancy.tenant_email || 'Tenant not linked'}
-                    </div>
-                    <div className="mt-1 text-xs capitalize text-slate-500">
-                      {tenancy.scope?.replace('_', ' ') || 'property'} · {tenancy.start_date || 'Start date not set'} – {tenancy.end_date || 'Open'}
+                    <div className="text-sm text-slate-600">{[
+                      tenancy.property?.address_line1 || tenancy.building?.address_line1,
+                      tenancy.property?.city || tenancy.building?.city,
+                      tenancy.property?.postcode || tenancy.building?.postcode,
+                    ].filter(Boolean).join(', ') || 'Address not provided'}</div>
+                    <div className="mt-1 text-xs capitalize text-slate-500">{tenancy.scope?.replaceAll('_', ' ') || 'property'} · {tenancy.tenancy_type || 'type not set'} · {tenancy.start_date || 'Start date not set'} – {tenancy.end_date || 'Open'}</div>
+                    {tenancy.status === 'draft' ? (
+                      <div className="mt-2 text-sm text-slate-600">
+                        Prospective occupants: {(tenancy.draft_occupants || []).map((occupant) => occupant.email || [occupant.first_name, occupant.last_name].filter(Boolean).join(' ')).filter(Boolean).join(', ') || 'Not entered'}
+                      </div>
+                    ) : (
+                      <div className="mt-3 grid gap-2 sm:grid-cols-2">
+                        {(tenancy.occupants || []).map((occupant) => (
+                          <div key={occupant.id} className="rounded border p-2 text-xs">
+                            <div className="font-medium">{occupant.name || [occupant.first_name, occupant.last_name].filter(Boolean).join(' ') || 'Tenant'} {occupant.is_lead && <Badge className="ml-1">Lead tenant</Badge>}</div>
+                            <div>{occupant.email || 'Email not provided'}</div>
+                            {occupant.phone && <div>{occupant.phone}</div>}
+                          </div>
+                        ))}
+                        {!tenancy.occupants?.length && <div className="text-xs text-slate-500">Tenant not linked.</div>}
+                      </div>
+                    )}
+                    {tenancy.rooms?.length > 0 && <div className="mt-2 text-xs text-slate-600">Room(s): {tenancy.rooms.filter((room) => !room.ended_at).map((room) => room.name).join(', ') || tenancy.rooms.map((room) => room.name).join(', ')}</div>}
+                    <div className="mt-2 flex flex-wrap gap-3 text-xs text-slate-600">
+                      {tenancy.rent_amount != null && <span>Rent: £{tenancy.rent_amount} / {tenancy.rent_frequency || 'monthly'}</span>}
+                      {tenancy.deposit_amount != null && <span>Deposit: £{tenancy.deposit_amount}{tenancy.deposit_status ? ` · ${tenancy.deposit_status}` : ''}</span>}
+                      <span>Agreement: {tenancy.agreements?.[0]?.status || 'Not recorded'}</span>
                     </div>
                   </div>
                   <div className="flex items-center gap-2">
                     <Badge variant={tenancy.status === 'active' ? 'default' : 'outline'}>{tenancy.status || 'active'}</Badge>
+                    {tenancy.status === 'draft' && (
+                      <>
+                        <TenancyDialog
+                          key={tenancy.id}
+                          tenancy={tenancy}
+                          propertyId={tenancy.property_id}
+                          buildingId={tenancy.building_id}
+                          onCreated={() => { load(); onChanged(); }}
+                        />
+                        <Button type="button" size="sm" onClick={() => activateTenancy(tenancy)}>Activate & invite</Button>
+                      </>
+                    )}
                     {tenancy.status === 'active' && (
                       <Button type="button" size="sm" variant="outline" onClick={() => endTenancy(tenancy)}>End tenancy</Button>
                     )}
                   </div>
                 </div>
-                {tenancy.rent_amount != null && (
-                  <div className="mt-2 text-sm text-slate-600">Rent: £{tenancy.rent_amount} / {tenancy.rent_frequency || 'monthly'}</div>
-                )}
               </div>
             ))}
           </div>
@@ -2869,6 +3748,198 @@ function StatCard({ icon: Icon, label, value, color }) {
   );
 }
 
+function NoticesTab({ api, profile, tenancies }) {
+  const [notices, setNotices] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [selectedId, setSelectedId] = useState('');
+  const [form, setForm] = useState({
+    tenancy_id: '',
+    category: 'General tenancy communication',
+    title: '',
+    message: '',
+  });
+  const [saving, setSaving] = useState(false);
+
+  const load = useCallback(async () => {
+    try {
+      const result = await api('notices');
+      setNotices(result.notices || []);
+    } catch (err) {
+      toast.error(err.message);
+    } finally {
+      setLoading(false);
+    }
+  }, [api]);
+
+  useEffect(() => { load(); }, [load]);
+
+  const selected = notices.find((notice) => notice.id === selectedId) || notices[0] || null;
+
+  async function save(issue = false) {
+    if (!form.tenancy_id || !form.title.trim() || !form.message.trim()) {
+      toast.error('Select a tenancy and enter a title and message');
+      return;
+    }
+    setSaving(true);
+    try {
+      const result = await api('notices', {
+        method: 'POST',
+        body: JSON.stringify({ ...form, issue }),
+      });
+      setSelectedId(result.notice?.id || '');
+      setForm({ tenancy_id: '', category: 'General tenancy communication', title: '', message: '' });
+      await load();
+      toast.success(issue ? 'Notice issued' : 'Notice draft saved');
+    } catch (err) {
+      toast.error(err.message);
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function acknowledge(noticeId) {
+    try {
+      await api('notices/acknowledge', {
+        method: 'POST',
+        body: JSON.stringify({ notice_id: noticeId }),
+      });
+      await load();
+      toast.success('Receipt acknowledged');
+    } catch (err) {
+      toast.error(err.message);
+    }
+  }
+
+  async function withdraw(notice) {
+    const reason = window.prompt('Optional reason for withdrawing this notice');
+    if (reason === null) return;
+    try {
+      await api(`notices/${notice.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ action: 'withdraw', reason }),
+      });
+      await load();
+      toast.success('Notice withdrawn');
+    } catch (err) {
+      toast.error(err.message);
+    }
+  }
+
+  return (
+    <div className="grid gap-4 lg:grid-cols-[320px_minmax(0,1fr)]">
+      <Card>
+        <CardHeader>
+          <CardTitle>{profile?.role === 'landlord' ? 'Tenancy Notices' : 'My Notices'}</CardTitle>
+          <CardDescription>
+            Platform communication is separate from formal legal notices and does not guarantee legal validity or service.
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="space-y-3">
+          {profile?.role === 'landlord' && (
+            <div className="space-y-3 rounded-lg border p-3">
+              <div>
+                <Label>Tenancy</Label>
+                <Select value={form.tenancy_id} onValueChange={(value) => setForm({ ...form, tenancy_id: value })}>
+                  <SelectTrigger><SelectValue placeholder="Select tenancy"/></SelectTrigger>
+                  <SelectContent>
+                    {(tenancies || []).filter((tenancy) => tenancy.status !== 'draft').map((tenancy) => (
+                      <SelectItem key={tenancy.id} value={tenancy.id}>{tenancy.property?.address_line1 || tenancy.property?.name || tenancy.id}</SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
+              <div>
+                <Label>Category</Label>
+                <Select value={form.category} onValueChange={(value) => setForm({ ...form, category: value })}>
+                  <SelectTrigger><SelectValue/></SelectTrigger>
+                  <SelectContent>
+                    {[
+                      'General tenancy communication',
+                      'Property access arrangements',
+                      'Inspection notifications',
+                      'Maintenance-related notices',
+                      'Rent-related notices',
+                      'Tenancy correspondence',
+                      'Other landlord-defined notice',
+                    ].map((category) => <SelectItem key={category} value={category}>{category}</SelectItem>)}
+                  </SelectContent>
+                </Select>
+              </div>
+              <div><Label>Title</Label><Input value={form.title} onChange={(event) => setForm({ ...form, title: event.target.value })}/></div>
+              <div><Label>Message</Label><Textarea rows={5} value={form.message} onChange={(event) => setForm({ ...form, message: event.target.value })}/></div>
+              <div className="flex gap-2">
+                <Button variant="outline" onClick={() => save(false)} disabled={saving}>Save draft</Button>
+                <Button onClick={() => save(true)} disabled={saving}>Preview and issue</Button>
+              </div>
+            </div>
+          )}
+          {loading ? (
+            <div className="py-6 text-center text-slate-500"><Loader2 className="mr-2 inline h-4 w-4 animate-spin"/>Loading notices...</div>
+          ) : notices.length === 0 ? (
+            <div className="py-6 text-center text-sm text-slate-500">No notices yet.</div>
+          ) : (
+            notices.map((notice) => (
+              <button
+                type="button"
+                key={notice.id}
+                onClick={() => setSelectedId(notice.id)}
+                className={`w-full rounded-lg border p-3 text-left ${selected?.id === notice.id ? 'border-brand-500 bg-brand-50' : 'border-slate-200'}`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="font-semibold text-sm">{notice.title}</div>
+                  <Badge variant="outline" className="capitalize">{notice.status}</Badge>
+                </div>
+                <div className="mt-1 text-xs text-slate-500">{notice.category}</div>
+              </button>
+            ))
+          )}
+        </CardContent>
+      </Card>
+      <Card>
+        <CardHeader>
+          <CardTitle>{selected?.title || 'Select a notice'}</CardTitle>
+          {selected && <CardDescription>{selected.category} · {selected.issued_at ? new Date(selected.issued_at).toLocaleString() : 'Draft'}</CardDescription>}
+        </CardHeader>
+        <CardContent>
+          {selected ? (
+            <div className="space-y-4">
+              <div className="whitespace-pre-wrap text-sm text-slate-700">{selected.message}</div>
+              {Array.isArray(selected.attachments) && selected.attachments.length > 0 && (
+                <div className="text-sm">
+                  <div className="font-semibold">Attachments</div>
+                  {selected.attachments.map((attachment, index) => (
+                    <div key={index} className="text-slate-600">{attachment.name || attachment.file_path || 'Attachment'}</div>
+                  ))}
+                </div>
+              )}
+              {profile?.role === 'tenant' && selected.status === 'issued' && (
+                selected.acknowledgements?.some((ack) => ack.recipient_id === profile.id)
+                  ? <Badge variant="secondary">Receipt acknowledged</Badge>
+                  : <Button onClick={() => acknowledge(selected.id)}>Acknowledge receipt</Button>
+              )}
+              {profile?.role === 'landlord' && selected.status === 'issued' && (
+                <div className="flex items-center justify-between gap-3">
+                  <div className="text-xs text-slate-500">
+                    {(selected.tenancy_notice_recipients || []).length} recipient(s)
+                    {' · '}
+                    {(selected.acknowledgements || []).length} acknowledged
+                  </div>
+                  <Button variant="outline" size="sm" onClick={() => withdraw(selected)}>Withdraw</Button>
+                </div>
+              )}
+              {selected.withdrawal_reason && (
+                <p className="rounded border border-amber-200 bg-amber-50 p-3 text-sm text-amber-800">
+                  Withdrawal reason: {selected.withdrawal_reason}
+                </p>
+              )}
+            </div>
+          ) : <p className="py-12 text-center text-sm text-slate-500">Select a notice to read it.</p>}
+        </CardContent>
+      </Card>
+    </div>
+  );
+}
+
 function ApplicationsTab({ api, profile, properties }) {
   const [applications, setApplications] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -2927,7 +3998,18 @@ function ApplicationsTab({ api, profile, properties }) {
 
   async function updateStatus(applicationId, status) {
     try {
-      await api(`applications/${applicationId}`, { method: 'PATCH', body: JSON.stringify({ status }) });
+      const body = { status };
+      if (status === 'rejected') {
+        const reason = window.prompt('Enter a reason for rejection');
+        if (!reason?.trim()) { toast.error('A rejection reason is required'); return; }
+        body.rejection_reason = reason.trim();
+      }
+      if (status === 'additional_info_requested') {
+        const request = window.prompt('What additional information or replacement document is required?');
+        if (!request?.trim()) { toast.error('A request is required'); return; }
+        body.additional_information_requested = request.trim();
+      }
+      await api(`applications/${applicationId}`, { method: 'PATCH', body: JSON.stringify(body) });
       load();
       toast.success('Application updated');
     } catch (err) {
@@ -3054,7 +4136,7 @@ function ApplicationsTab({ api, profile, properties }) {
                   {app.message ? <p className="mt-3 text-sm text-slate-600">{app.message}</p> : null}
                   {profile?.role === 'landlord' && (
                     <div className="mt-4 flex gap-2 flex-wrap">
-                      {['approved','declined','reviewing'].map((next) => (
+                      {['under_review','additional_info_requested','approved','rejected'].map((next) => (
                         <Button key={next} size="sm" variant={app.status === next ? 'secondary' : 'outline'} onClick={() => updateStatus(app.id, next)}>{next}</Button>
                       ))}
                     </div>
@@ -3172,23 +4254,33 @@ function PropertyGalleryTab({ properties }) {
   );
 }
 
-function PaymentsTab({ api, profile, properties }) {
+function PaymentsTab({ api, profile, properties, tenancyId, tenantTenancies = [] }) {
   const [payments, setPayments] = useState([]);
   const [loading, setLoading] = useState(true);
   const [tenancies, setTenancies] = useState([]);
   const [form, setForm] = useState({ tenancy_id: '', amount: '', payment_date: '', rent_period: '', reference: '', proof_text: '', idempotency_key: '' });
   const [proofFile, setProofFile] = useState(null);
+  const [uploadedProofPath, setUploadedProofPath] = useState('');
+  const [supersedesPaymentId, setSupersedesPaymentId] = useState('');
   const [rejectionReason, setRejectionReason] = useState({});
   const [saving, setSaving] = useState(false);
 
   const load = useCallback(async () => {
     try {
-      const result = await api('payments');
+      if (profile?.role === 'tenant' && !tenancyId) {
+        setPayments([]);
+        setLoading(false);
+        return;
+      }
+      const path = profile?.role === 'tenant'
+        ? `payments?tenancy_id=${encodeURIComponent(tenancyId)}`
+        : 'payments';
+      const result = await api(path);
       setPayments(result.payments || []);
     } catch (err) {
       toast.error(err.message);
     } finally { setLoading(false); }
-  }, [api]);
+  }, [api, profile?.role, tenancyId]);
 
   useEffect(() => { load(); }, [load]);
 
@@ -3198,47 +4290,47 @@ function PaymentsTab({ api, profile, properties }) {
       return undefined;
     }
 
-    let active = true;
-    (async () => {
-      try {
-        const details = await Promise.all(properties.map((property) => api(`properties/${property.id}`)));
-        const linkedTenancies = details.flatMap((detail) => (
-          (detail.tenancies || [])
-            .filter((tenancy) => tenancy.status === 'active')
-            .map((tenancy) => ({
-              ...tenancy,
-              property_label: detail.property?.name || detail.property?.address_line1 || 'Property',
-            }))
-        ));
-        if (active) setTenancies(linkedTenancies);
-      } catch (error) {
-        if (active) toast.error(error.message || 'Unable to load your tenancies');
-      }
-    })();
-
-    return () => { active = false; };
-  }, [api, profile?.role, properties]);
+    const activeTenancies = tenantTenancies
+      .filter((tenancy) => tenancy.status === 'active')
+      .filter((tenancy) => !tenancyId || tenancy.id === tenancyId)
+      .map((tenancy) => ({
+        ...tenancy,
+        property_label: tenancy.property?.name || tenancy.property?.unit_name || tenancy.building?.name || tenancy.property?.address_line1 || 'Property',
+      }));
+    setTenancies(activeTenancies);
+    setForm((current) => ({
+      ...current,
+      tenancy_id: activeTenancies.some((tenancy) => tenancy.id === tenancyId) ? tenancyId : '',
+    }));
+    return undefined;
+  }, [profile?.role, tenantTenancies, tenancyId]);
 
   async function submitPayment() {
-    if (!form.tenancy_id || !form.amount) { toast.error('Tenancy and amount required'); return; }
+    if (!form.tenancy_id || !form.amount || !form.rent_period) { toast.error('Tenancy, amount, and rent period are required'); return; }
+    if (!proofFile && !form.proof_text.trim()) { toast.error('Attach payment evidence or add a payment note'); return; }
     setSaving(true);
     try {
-      let proof_path = null;
-      if (proofFile) {
-        proof_path = (await uploadPrivateEvidence(proofFile)).path;
+      let proof_path = uploadedProofPath || null;
+      if (proofFile && !proof_path) {
+        proof_path = (await uploadToBucket('payment-evidence', proofFile)).path;
+        setUploadedProofPath(proof_path);
       }
       const idempotencyKey = form.idempotency_key || crypto.randomUUID();
+      setForm((current) => ({ ...current, idempotency_key: idempotencyKey }));
       await api('payments', {
         method: 'POST',
         body: JSON.stringify({
           ...form,
           proof_path,
           idempotency_key: idempotencyKey,
+          supersedes_payment_id: supersedesPaymentId || null,
         }),
       });
       toast.success('Payment evidence submitted for landlord review');
-      setForm({ tenancy_id: '', amount: '', payment_date: '', rent_period: '', reference: '', proof_text: '', idempotency_key: '' });
+      setForm({ tenancy_id: profile?.role === 'tenant' ? tenancyId || '' : '', amount: '', payment_date: '', rent_period: '', reference: '', proof_text: '', idempotency_key: '' });
       setProofFile(null);
+      setUploadedProofPath('');
+      setSupersedesPaymentId('');
       load();
     } catch (err) {
       toast.error(err.message);
@@ -3255,12 +4347,28 @@ function PaymentsTab({ api, profile, properties }) {
     }
   }
 
+  function prepareResubmission(payment) {
+    setForm({
+      tenancy_id: payment.tenancy_id,
+      amount: String(payment.amount),
+      payment_date: '',
+      rent_period: payment.rent_period || '',
+      reference: payment.reference || '',
+      proof_text: '',
+      idempotency_key: crypto.randomUUID(),
+    });
+    setSupersedesPaymentId(payment.id);
+    setProofFile(null);
+    setUploadedProofPath('');
+  }
+
   async function reject(paymentId) {
     const reason = String(rejectionReason[paymentId] || '').trim();
     if (!reason) {
       toast.error('A rejection reason is required');
       return;
     }
+
     try {
       await api(`payments/${paymentId}`, {
         method: 'PATCH',
@@ -3279,7 +4387,7 @@ function PaymentsTab({ api, profile, properties }) {
         <CardTitle>Payments</CardTitle>
         <CardDescription>
           {profile?.role === 'tenant'
-            ? 'Submit a payment record for one of your active tenancies.'
+          ? 'Submit rent evidence for one of your active tenancies. Evidence remains pending until your landlord reviews it.'
             : 'Review tenant payment records. Approval records a landlord confirmation; it does not verify a bank transfer.'}
         </CardDescription>
       </CardHeader>
@@ -3309,8 +4417,24 @@ function PaymentsTab({ api, profile, properties }) {
                   <div><Label>Reference (optional)</Label><Input value={form.reference} onChange={(e) => setForm({ ...form, reference: e.target.value })} /></div>
                 </div>
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                  <div><Label>Rent period</Label><Input type="month" value={form.rent_period} onChange={(e) => setForm({ ...form, rent_period: e.target.value })} /></div>
-                  <div><Label>Payment evidence</Label><Input type="file" accept="image/*,application/pdf" onChange={(e) => setProofFile(e.target.files?.[0] || null)} /></div>
+                  <div><Label>Rent period</Label><Input type="date" required value={form.rent_period} onChange={(e) => setForm({ ...form, rent_period: e.target.value })} /></div>
+                  <div>
+                    <Label>Payment evidence</Label>
+                    <Input type="file" accept="application/pdf,image/jpeg,image/png,image/webp,text/plain" onChange={(e) => {
+                      const selectedFile = e.target.files?.[0] || null;
+                      if (selectedFile?.size > MAX_DOCUMENT_SIZE_BYTES) {
+                        e.target.value = '';
+                        setProofFile(null);
+                        setUploadedProofPath('');
+                        toast.error(MAX_DOCUMENT_SIZE_ERROR);
+                        return;
+                      }
+                      setProofFile(selectedFile);
+                      setUploadedProofPath('');
+                      setForm((current) => ({ ...current, idempotency_key: '' }));
+                    }} />
+                    <p className="mt-1 text-xs text-slate-500">PDF, JPG/JPEG, PNG, WebP or TXT, up to 20 MB.</p>
+                  </div>
                 </div>
                 <div><Label>Payment note (optional)</Label><Textarea rows={3} value={form.proof_text} onChange={(e) => setForm({ ...form, proof_text: e.target.value })} /></div>
                 <Button onClick={submitPayment} disabled={saving || !tenancies.some((tenancy) => tenancy.id === form.tenancy_id)} className="bg-brand-500 hover:bg-brand-600 text-white">
@@ -3330,11 +4454,15 @@ function PaymentsTab({ api, profile, properties }) {
                       <div className="text-sm text-slate-500">Tenancy {payment.tenancy_id}</div>
                       <div className="font-semibold text-slate-900">£{payment.amount}</div>
                     </div>
-                    <div className="text-right text-xs text-slate-500">{payment.status}</div>
+                    <div className="text-right text-xs text-slate-500">{payment.status} · {payment.rent_period || 'Period unavailable'}</div>
                   </div>
                   <div className="mt-2 text-sm text-slate-600">Date: {payment.payment_date || 'N/A'}</div>
                   {payment.reference ? <div className="text-sm text-slate-600">Reference: {payment.reference}</div> : null}
+                  {payment.proof_file_url ? <a href={payment.proof_file_url} target="_blank" rel="noreferrer" className="mt-2 inline-block text-sm text-brand-600 hover:underline">View submitted evidence</a> : null}
                   {payment.rejection_reason ? <div className="mt-2 text-sm text-red-700">Rejection reason: {payment.rejection_reason}</div> : null}
+                  {profile?.role === 'tenant' && payment.status === 'rejected' && (
+                    <Button variant="outline" className="mt-3" onClick={() => prepareResubmission(payment)}>Resubmit evidence</Button>
+                  )}
                   {profile?.role === 'landlord' && payment.status === 'pending' ? (
                     <div className="mt-3 space-y-2">
                       <Textarea
@@ -3357,145 +4485,353 @@ function PaymentsTab({ api, profile, properties }) {
   );
 }
 
-function ChatTab({ api, profile, properties }) {
-  const [tenancies, setTenancies] = useState([]);
-  const [selectedTenancyId, setSelectedTenancyId] = useState('');
-
-  const [messages, setMessages] = useState([]);
+function DepositsTab({ api, profile, tenancyId }) {
+  const [accounts, setAccounts] = useState([]);
   const [loading, setLoading] = useState(true);
-  const [sending, setSending] = useState(false);
-  const [input, setInput] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [evidenceFile, setEvidenceFile] = useState(null);
+  const [uploadedEvidencePath, setUploadedEvidencePath] = useState('');
+  const [form, setForm] = useState({
+    tenancy_id: '',
+    transaction_type: 'received',
+    amount: '',
+    transaction_date: '',
+    description: '',
+    idempotency_key: '',
+  });
 
-  useEffect(() => {
-    (async () => {
-      try {
-        const propertyIds = properties.map((property) => property.id);
-        for (const propertyId of propertyIds) {
-          const result = await api(`properties/${propertyId}`);
-          for (const tenancy of result.tenancies || []) {
-            setTenancies((current) => current.some((item) => item.id === tenancy.id) ? current : [...current, { ...tenancy, property_name: result.property?.name || result.property?.address_line1 }]);
-          }
-        }
-      } catch (error) { toast.error(error.message); }
-    })();
-  }, [api, properties]);
-  useEffect(() => {
-    if (!selectedTenancyId && tenancies.length) setSelectedTenancyId(tenancies[0].id);
-  }, [tenancies, selectedTenancyId]);
-
-  const loadMessages = useCallback(async () => {
-    if (!selectedTenancyId) {
-      setMessages([]);
-      setLoading(false);
-      return;
-    }
+  const load = useCallback(async () => {
     setLoading(true);
     try {
-      const result = await api(`messages?tenancy_id=${encodeURIComponent(selectedTenancyId)}`);
-      setMessages((result.messages || []).sort((a, b) => new Date(a.created_at) - new Date(b.created_at)));
-    } catch (err) {
-      toast.error(err.message);
+      const path = profile?.role === 'tenant' && tenancyId
+        ? `deposits?tenancy_id=${encodeURIComponent(tenancyId)}`
+        : 'deposits';
+      if (profile?.role === 'tenant' && !tenancyId) {
+        setAccounts([]);
+        return;
+      }
+      const result = await api(path);
+      setAccounts(result.deposits || []);
+      if (profile?.role === 'landlord' && result.deposits?.length
+        && !result.deposits.some((account) => account.tenancy_id === form.tenancy_id)) {
+        setForm((current) => current.tenancy_id === result.deposits[0].tenancy_id
+          ? current
+          : { ...current, tenancy_id: result.deposits[0].tenancy_id });
+      }
+    } catch (error) {
+      toast.error(error.message);
     } finally {
       setLoading(false);
     }
-  }, [api, selectedTenancyId]);
+  }, [api, form.tenancy_id, profile?.role, tenancyId]);
 
-  useEffect(() => {
-    loadMessages();
-  }, [loadMessages]);
+  useEffect(() => { load(); }, [load]);
 
-  useEffect(() => {
-    if (!selectedTenancyId) return;
-    const channel = supabase.channel(`chat-messages-${selectedTenancyId}`)
-      .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'messages', filter: `tenancy_id=eq.${selectedTenancyId}` }, (payload) => {
-        loadMessages();
-      })
-      .subscribe();
-
-    return () => {
-      supabase.removeChannel(channel);
-    };
-  }, [selectedTenancyId, loadMessages]);
-
-  async function sendMessage() {
-    if (!selectedTenancyId) {
-      toast.error('Select a tenancy before sending a message');
+  async function recordTransaction() {
+    if (!form.tenancy_id || !form.amount) {
+      toast.error('Choose a tenancy and enter an amount');
       return;
     }
-    if (!input.trim()) {
-      toast.error('Message text required');
+    setSaving(true);
+    try {
+      const idempotencyKey = form.idempotency_key || crypto.randomUUID();
+      setForm((current) => ({ ...current, idempotency_key: idempotencyKey }));
+      let evidencePath = uploadedEvidencePath || null;
+      if (evidenceFile && !evidencePath) {
+        evidencePath = (await uploadToBucket('payment-evidence', evidenceFile)).path;
+        setUploadedEvidencePath(evidencePath);
+      }
+      await api('deposits', {
+        method: 'POST',
+        body: JSON.stringify({ ...form, idempotency_key: idempotencyKey, evidence_path: evidencePath }),
+      });
+      toast.success('Deposit transaction recorded');
+      setForm((current) => ({ ...current, amount: '', transaction_date: '', description: '', idempotency_key: '' }));
+      setEvidenceFile(null);
+      setUploadedEvidencePath('');
+      await load();
+    } catch (error) {
+      toast.error(error.message);
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle>Deposit management</CardTitle>
+        <CardDescription>Deposits are tracked separately from recurring rent. Recording a transaction does not imply deposit protection or legal compliance.</CardDescription>
+      </CardHeader>
+      <CardContent className="space-y-5">
+        {profile?.role === 'landlord' && (
+          <div className="grid gap-3 rounded-lg border p-4 md:grid-cols-2">
+            <div className="md:col-span-2">
+              <Label>Tenancy</Label>
+              <Select value={form.tenancy_id} onValueChange={(tenancy_id) => setForm((current) => ({ ...current, tenancy_id, idempotency_key: '' }))}>
+                <SelectTrigger><SelectValue placeholder="Choose a tenancy" /></SelectTrigger>
+                <SelectContent>
+                  {accounts.map((account) => (
+                    <SelectItem key={account.tenancy_id} value={account.tenancy_id}>
+                      {account.property_label} · Deposit £{Number(account.agreed_amount).toFixed(2)}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+            <div>
+              <Label>Transaction type</Label>
+              <Select value={form.transaction_type} onValueChange={(transaction_type) => setForm((current) => ({ ...current, transaction_type, idempotency_key: '' }))}>
+                <SelectTrigger><SelectValue /></SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="received">Amount received</SelectItem>
+                  <SelectItem value="refund">Refund</SelectItem>
+                  <SelectItem value="deduction">Deduction</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+            <div><Label>Amount (£)</Label><Input type="number" min="0.01" step="0.01" value={form.amount} onChange={(event) => setForm((current) => ({ ...current, amount: event.target.value, idempotency_key: '' }))} /></div>
+            <div><Label>Transaction date</Label><Input type="date" value={form.transaction_date} onChange={(event) => setForm((current) => ({ ...current, transaction_date: event.target.value, idempotency_key: '' }))} /></div>
+            <div><Label>Evidence (optional)</Label><Input type="file" accept="application/pdf,image/jpeg,image/png,image/webp,text/plain" onChange={(event) => {
+              const selectedFile = event.target.files?.[0] || null;
+              if (selectedFile?.size > MAX_DOCUMENT_SIZE_BYTES) {
+                event.target.value = '';
+                setEvidenceFile(null);
+                setUploadedEvidencePath('');
+                toast.error(MAX_DOCUMENT_SIZE_ERROR);
+                return;
+              }
+              setEvidenceFile(selectedFile);
+              setUploadedEvidencePath('');
+              setForm((current) => ({ ...current, idempotency_key: '' }));
+            }} /><p className="mt-1 text-xs text-slate-500">PDF, JPG/JPEG, PNG, WebP or TXT, up to 20 MB.</p></div>
+            <div className="md:col-span-2"><Label>Notes</Label><Textarea rows={2} maxLength={2000} value={form.description} onChange={(event) => setForm((current) => ({ ...current, description: event.target.value, idempotency_key: '' }))} /></div>
+            <div className="md:col-span-2"><Button onClick={recordTransaction} disabled={saving || !accounts.some((account) => account.tenancy_id === form.tenancy_id && account.agreed_amount > 0)} className="bg-brand-500 hover:bg-brand-600 text-white">{saving ? 'Saving…' : 'Record deposit transaction'}</Button></div>
+            {accounts.length > 0 && !accounts.some((account) => account.tenancy_id === form.tenancy_id && account.agreed_amount > 0)
+              ? <p className="text-sm text-amber-700 md:col-span-2">Set an agreed deposit amount on this tenancy before recording deposit transactions.</p>
+              : null}
+          </div>
+        )}
+        {loading ? <Loader2 className="h-5 w-5 animate-spin" /> : accounts.length === 0 ? (
+          <p className="text-sm text-slate-500">No deposit information is available for this tenancy.</p>
+        ) : accounts.map((account) => (
+          <div key={account.tenancy_id} className="space-y-3 rounded-lg border p-4">
+            <div className="font-semibold">{account.property_label}</div>
+            <div className="grid gap-2 text-sm sm:grid-cols-3">
+              <div>Agreed: £{Number(account.agreed_amount).toFixed(2)}</div>
+              <div>Received: £{Number(account.received_amount).toFixed(2)}</div>
+              <div>Outstanding: £{Number(account.outstanding_amount).toFixed(2)}</div>
+            </div>
+            <div className="text-xs text-slate-500">Status: {account.status} · Refunded £{Number(account.refunded_amount).toFixed(2)} · Deductions £{Number(account.deducted_amount).toFixed(2)}</div>
+            {account.transactions.length === 0 ? <p className="text-xs text-slate-500">No deposit transactions recorded.</p> : (
+              <div className="space-y-1">
+                {account.transactions.map((transaction) => (
+                  <div key={transaction.id} className="flex flex-wrap items-center justify-between gap-2 rounded border px-3 py-2 text-xs">
+                    <span>{transaction.transaction_date} · {transaction.transaction_type} · £{Number(transaction.amount).toFixed(2)}{transaction.description ? ` · ${transaction.description}` : ''}</span>
+                    {transaction.evidence_url ? <a href={transaction.evidence_url} target="_blank" rel="noreferrer" className="text-brand-600 hover:underline">View evidence</a> : null}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        ))}
+      </CardContent>
+    </Card>
+  );
+}
+
+function ChatTab({ api, profile, initialTenancyId, initialParticipantId, onConversationsChange }) {
+  const [conversations, setConversations] = useState([]);
+  const [selectedConversationKey, setSelectedConversationKey] = useState('');
+  const [messages, setMessages] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [messagesLoading, setMessagesLoading] = useState(false);
+  const [sending, setSending] = useState(false);
+  const [input, setInput] = useState('');
+  const [error, setError] = useState('');
+  const [messageError, setMessageError] = useState('');
+  const [realtimeStatus, setRealtimeStatus] = useState('connecting');
+  const selectedConversation = conversations.find((item) => item.conversation_key === selectedConversationKey);
+  const selectedTenancyId = selectedConversation?.tenancy_id;
+  const selectedParticipantId = selectedConversation?.participant_id;
+  const selectedThreadKey = selectedConversation?.conversation_key;
+
+  const loadConversations = useCallback(async () => {
+    try {
+      const result = await api('messages/conversations');
+      const nextConversations = result.conversations || [];
+      setConversations(nextConversations);
+      setError('');
+      onConversationsChange?.(nextConversations);
+      return nextConversations;
+    } catch (loadError) {
+      setError(loadError.message || 'Unable to load conversations');
+      return null;
+    } finally {
+      setLoading(false);
+    }
+  }, [api, onConversationsChange]);
+
+  useEffect(() => { loadConversations(); }, [loadConversations]);
+  useEffect(() => {
+    const timer = setInterval(loadConversations, 15000);
+    return () => clearInterval(timer);
+  }, [loadConversations]);
+
+  useEffect(() => {
+    if (!conversations.length) {
+      setSelectedConversationKey('');
+      return;
+    }
+    if (initialTenancyId && !selectedConversationKey) {
+      const requested = conversations.find((item) => item.tenancy_id === initialTenancyId
+        && (!initialParticipantId || item.participant_id === initialParticipantId));
+      if (requested && requested.conversation_key !== selectedConversationKey) {
+        setSelectedConversationKey(requested.conversation_key);
+        return;
+      }
+    }
+    if (!conversations.some((item) => item.conversation_key === selectedConversationKey)) {
+      setSelectedConversationKey(conversations[0].conversation_key);
+    }
+  }, [conversations, initialTenancyId, initialParticipantId, selectedConversationKey]);
+
+  const loadMessages = useCallback(async () => {
+    if (!selectedTenancyId || !selectedParticipantId) {
+      setMessages([]);
+      setMessagesLoading(false);
+      return;
+    }
+    setMessagesLoading(true);
+    try {
+      const query = new URLSearchParams({
+        tenancy_id: selectedTenancyId,
+        participant_id: selectedParticipantId,
+      });
+      const result = await api(`messages?${query.toString()}`);
+      setMessages(result.messages || []);
+      setMessageError('');
+      await loadConversations();
+    } catch (loadError) {
+      setMessageError(loadError.message || 'Unable to load this conversation');
+    } finally {
+      setMessagesLoading(false);
+    }
+  }, [api, loadConversations, selectedTenancyId, selectedParticipantId]);
+
+  useEffect(() => { loadMessages(); }, [loadMessages]);
+  useEffect(() => {
+    if (!selectedThreadKey) return undefined;
+    const timer = setInterval(loadMessages, 15000);
+    return () => clearInterval(timer);
+  }, [loadMessages, selectedThreadKey]);
+  useEffect(() => {
+    if (!selectedThreadKey) return undefined;
+    const channel = supabase.channel(`chat-messages-${selectedThreadKey}`)
+      .on('postgres_changes', {
+        event: '*',
+        schema: 'public',
+        table: 'messages',
+        filter: `tenancy_id=eq.${selectedTenancyId}`,
+      }, () => {
+        loadMessages();
+      })
+      .subscribe((status) => {
+        setRealtimeStatus(status === 'SUBSCRIBED' ? 'connected' : 'unavailable');
+      });
+    return () => { supabase.removeChannel(channel); };
+  }, [selectedTenancyId, selectedThreadKey, loadMessages]);
+
+  async function sendMessage() {
+    const content = input.trim();
+    if (!selectedConversation || !content) {
+      toast.error('Select a conversation and enter a message');
       return;
     }
     setSending(true);
     try {
-      await api('messages', { method: 'POST', body: JSON.stringify({ tenancy_id: selectedTenancyId, content: input.trim() }) });
+      const result = await api('messages', {
+        method: 'POST',
+        body: JSON.stringify({
+          tenancy_id: selectedConversation.tenancy_id,
+          recipient_id: profile?.role === 'landlord'
+            ? selectedConversation.participant_id
+            : selectedConversation.counterpart.id,
+          content,
+        }),
+      });
+      setMessages((current) => current.some((item) => item.id === result.message.id)
+        ? current
+        : [...current, result.message]);
       setInput('');
-    } catch (err) {
-      toast.error(err.message);
+      await loadConversations();
+    } catch (sendError) {
+      toast.error(sendError.message || 'Unable to send message');
     } finally {
       setSending(false);
     }
   }
 
   return (
-    <Card className="h-full flex flex-col">
+    <Card className="flex min-h-[620px] flex-col">
       <CardHeader>
-        <CardTitle>Realtime chat</CardTitle>
-        <CardDescription>Chat with the landlord or tenant for this property in real time.</CardDescription>
+        <CardTitle>Private messages</CardTitle>
+        <CardDescription>Conversations are separated by tenancy and tenant. Historical tenancy messages remain available.</CardDescription>
       </CardHeader>
-      <CardContent className="flex-1 min-h-0 flex flex-col gap-4 overflow-hidden">
-        <div className="grid gap-4 mb-6 flex-shrink-0">
-          <div>
-            <Label>Tenancy</Label>
-            <Select value={selectedTenancyId} onValueChange={(value) => setSelectedTenancyId(value)}>
-              <SelectTrigger><SelectValue placeholder="Select tenancy" /></SelectTrigger>
-              <SelectContent>
-                {tenancies.map((tenancy) => (
-                  <SelectItem key={tenancy.id} value={tenancy.id}>{tenancy.property_name || 'Property'} · {tenancy.scope === 'room' ? 'Individual room' : tenancy.scope === 'flat_unit' ? 'Individual flat/unit' : tenancy.scope === 'building' ? 'Whole building' : 'Standalone property'}</SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          </div>
-        </div>
-
-        {!selectedTenancyId ? (
-          <div className="text-center py-8 text-slate-500">Select a tenancy to start the chat.</div>
-        ) : loading ? (
-          <div className="text-center py-8 text-slate-500"><Loader2 className="inline-block h-5 w-5 animate-spin mr-2"/>Loading messages...</div>
-        ) : (
-          <div className="flex-1 min-h-0 flex flex-col gap-4 overflow-hidden">
-            <div className="rounded-2xl border border-slate-200 bg-slate-50 p-4 flex-shrink-0">
-              <div className="text-sm text-slate-500">Private tenancy conversation</div>
-              <div className="font-semibold text-slate-900">{tenancies.find((tenancy) => tenancy.id === selectedTenancyId)?.property_name || 'Selected tenancy'}</div>
-            </div>
-
-            <div className="flex-1 min-h-0 overflow-y-auto space-y-3 px-2 pb-2">
-              {messages.length === 0 ? (
-                <div className="text-center py-12 text-slate-500">No messages yet for this property.</div>
-              ) : messages.map((message) => {
-                const isMine = message.sender_id === profile?.id || message.sender?.id === profile?.id;
-                return (
-                  <div key={message.id} className={`flex ${isMine ? 'justify-end' : 'justify-start'}`}>
-                    <div className={`max-w-[85%] rounded-2xl p-3 ${isMine ? 'bg-brand-500 text-white' : 'bg-slate-100 text-slate-900'}`}>
-                      <div className="text-xs font-medium uppercase tracking-wide text-slate-500 mb-1">{isMine ? 'You' : message.sender_name || message.sender?.name || message.sender?.email || 'Partner'}</div>
-                      <div className="whitespace-pre-wrap text-sm">{message.content}</div>
-                      <div className="mt-2 text-[11px] text-slate-500 text-right">{new Date(message.created_at).toLocaleString()}</div>
+      <CardContent className="grid min-h-0 flex-1 gap-4 lg:grid-cols-[minmax(240px,1fr)_2fr]">
+        <div className="space-y-2 overflow-y-auto">
+          {loading ? <div className="flex items-center gap-2 py-4 text-sm text-slate-500"><Loader2 className="h-4 w-4 animate-spin"/>Loading conversations…</div>
+            : error ? <div className="space-y-2 text-sm text-red-700"><p>{error}</p><Button size="sm" variant="outline" onClick={loadConversations}>Retry</Button></div>
+              : conversations.length === 0 ? <p className="py-6 text-center text-sm text-slate-500">No eligible tenancy conversations yet. Draft tenancies are not shown.</p>
+                : conversations.map((conversation) => (
+                  <button
+                    type="button"
+                    key={conversation.conversation_key}
+                    onClick={() => setSelectedConversationKey(conversation.conversation_key)}
+                    className={`w-full rounded-lg border p-3 text-left ${selectedConversationKey === conversation.conversation_key ? 'border-brand-500 bg-brand-50' : 'bg-white hover:bg-slate-50'}`}
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <span className="font-semibold">{conversation.counterpart.name}</span>
+                      {conversation.unread_count > 0 && <Badge>{conversation.unread_count} unread</Badge>}
                     </div>
-                  </div>
-                );
-              })}
+                    <div className="mt-1 text-xs text-slate-600">{conversation.property_label}</div>
+                    <div className="mt-1 text-[11px] capitalize text-slate-500">{conversation.tenancy_status} tenancy</div>
+                    <div className="mt-2 truncate text-xs text-slate-500">{conversation.latest_message?.content || 'No messages yet'}</div>
+                    {conversation.latest_message?.created_at && <div className="mt-1 text-[11px] text-slate-400">{new Date(conversation.latest_message.created_at).toLocaleString()}</div>}
+                  </button>
+                ))}
+        </div>
+        {!selectedConversation ? <div className="flex items-center justify-center rounded-lg border p-6 text-center text-sm text-slate-500">Choose a landlord or tenant conversation.</div>
+          : <div className="flex min-h-0 flex-col gap-3 rounded-lg border p-3">
+            <div className="border-b pb-3">
+              <div className="font-semibold">{selectedConversation.counterpart.name}</div>
+              <div className="text-sm text-slate-500">{selectedConversation.property_label} · {selectedConversation.tenancy_status} tenancy</div>
+              <div className="text-xs text-slate-500">{realtimeStatus === 'connected' ? 'Live updates connected' : 'Live updates unavailable; checking for messages regularly'}</div>
             </div>
-
-            <div className="grid gap-3 flex-shrink-0 sticky bottom-0 bg-white/95 dark:bg-slate-950/95 border-t border-slate-200 dark:border-slate-800 pt-3">
-              <Textarea rows={3} value={input} onChange={(e) => setInput(e.target.value)} placeholder="Type your message here..." />
+            {messageError && <div role="alert" className="flex items-center justify-between gap-2 text-sm text-red-700"><span>{messageError}</span><Button size="sm" variant="outline" onClick={loadMessages}>Retry</Button></div>}
+            <div className="min-h-[280px] flex-1 space-y-3 overflow-y-auto px-1" aria-live="polite">
+              {messagesLoading && messages.length === 0 ? <div className="flex justify-center py-8"><Loader2 className="h-5 w-5 animate-spin"/></div>
+                : messages.length === 0 ? <div className="py-12 text-center text-sm text-slate-500">No messages in this conversation yet.</div>
+                  : messages.map((message) => {
+                    const isMine = message.sender_id === profile?.id;
+                    return <div key={message.id} className={`flex ${isMine ? 'justify-end' : 'justify-start'}`}>
+                      <div className={`max-w-[85%] rounded-2xl p-3 ${isMine ? 'bg-brand-500 text-white' : 'bg-slate-100 text-slate-900'}`}>
+                        <div className="mb-1 text-xs font-medium">{isMine ? 'You' : message.sender_name || 'Conversation participant'}</div>
+                        <div className="whitespace-pre-wrap text-sm">{message.content}</div>
+                        <div className="mt-2 text-right text-[11px] opacity-75">{new Date(message.created_at).toLocaleString()}{isMine && message.read_at ? ' · Read' : ''}</div>
+                      </div>
+                    </div>;
+                  })}
+            </div>
+            <div className="grid gap-2 border-t pt-3">
+              <Textarea rows={3} maxLength={5000} value={input} onChange={(event) => setInput(event.target.value)} placeholder="Write a private message…" />
               <div className="flex justify-end">
-                <Button onClick={sendMessage} disabled={sending} className="bg-brand-500 hover:bg-brand-600 text-white">
-                  {sending ? 'Sending...' : 'Send message'}
+                <Button onClick={sendMessage} disabled={sending || !input.trim()} className="bg-brand-500 text-white hover:bg-brand-600">
+                  {sending ? 'Sending…' : 'Send message'}
                 </Button>
               </div>
             </div>
-          </div>
-        )}
+          </div>}
       </CardContent>
     </Card>
   );
@@ -3505,16 +4841,58 @@ function Dashboard({ user, profile, onSignOut, loc, updateLoc }) {
   const router = useRouter();
   const lang = loc?.language || 'en';
   const [properties, setProperties] = useState([]);
-  const [stats, setStats] = useState({ properties: 0, tenancies: 0, openIssues: 0, expiringCompliance: 0 });
+  const [buildings, setBuildings] = useState([]);
+  const [portfolio, setPortfolio] = useState(() => summarizeLandlordPortfolio({}));
+  const [activity, setActivity] = useState([]);
+  const [notifications, setNotifications] = useState([]);
+  const [messageConversations, setMessageConversations] = useState([]);
+  const [chatTarget, setChatTarget] = useState({ tenancyId: '', participantId: '', requestId: 0 });
+  const [landlordTenancies, setLandlordTenancies] = useState([]);
+  const [tenantTenancies, setTenantTenancies] = useState([]);
+  const [selectedTenancyId, setSelectedTenancyId] = useState('');
+  const [activeTab, setActiveTab] = useState(profile?.role === 'landlord' ? 'dashboard' : 'tenant-dashboard');
   const [planInfo, setPlanInfo] = useState(null);
   const [loading, setLoading] = useState(true);
   const [copilotOpen, setCopilotOpen] = useState(false);
+  const [switchingRole, setSwitchingRole] = useState(false);
+  const unreadMessageCount = messageConversations.reduce((sum, item) => sum + Number(item.unread_count || 0), 0);
+
+  const refreshMessageConversations = useCallback(async () => {
+    try {
+      const result = await api('messages/conversations');
+      setMessageConversations(result.conversations || []);
+    } catch (error) {
+      console.error('Failed to refresh message conversations', error);
+    }
+  }, []);
+  const refreshNotifications = useCallback(async () => {
+    if (profile?.role !== 'landlord') return;
+    try {
+      const result = await api('notifications');
+      setNotifications(result.notifications || []);
+    } catch (error) {
+      console.error('Failed to refresh dashboard notifications', error);
+    }
+  }, [profile?.role]);
 
   const roleLabel = profile?.role === 'landlord'
     ? t('landlord', lang)
     : profile?.role === 'tenant'
       ? t('tenant', lang)
       : profile?.role;
+  const hasMultipleRoles = (profile?.roles || []).length > 1;
+
+  async function switchRole() {
+    const nextRole = profile?.role === 'landlord' ? 'tenant' : 'landlord';
+    setSwitchingRole(true);
+    try {
+      await api('me/role', { method: 'POST', body: JSON.stringify({ role: nextRole }) });
+      window.location.reload();
+    } catch (error) {
+      toast.error(error.message || 'Could not switch account role');
+      setSwitchingRole(false);
+    }
+  }
 
   const loadPlanInfo = useCallback(async () => {
     if (profile?.role !== 'landlord') return;
@@ -3528,32 +4906,94 @@ function Dashboard({ user, profile, onSignOut, loc, updateLoc }) {
 
   const loadAll = useCallback(async () => {
     try {
-      const pr = await api('properties');
+      const [pr, buildingResult] = await Promise.all([
+        api('properties'),
+        profile?.role === 'landlord' ? api('buildings') : Promise.resolve({ buildings: [] }),
+      ]);
       setProperties(pr.properties || []);
+      setBuildings(buildingResult.buildings || []);
       if (profile?.role === 'landlord') {
-        const [iss, comp, propertyDetails] = await Promise.all([
-          api('issues'),
+        const [tenancyResult, comp, maintenanceResult, inspectionResult, activityResult, notificationResult] = await Promise.all([
+          api('tenancies'),
           api('compliance'),
-          Promise.all((pr.properties || []).map((property) => api(`properties/${property.id}`))),
+          api('maintenance'),
+          api('inspections'),
+          api('activity-logs'),
+          api('notifications'),
         ]);
-        const totalTenancies = propertyDetails.reduce((total, detail) => total + (detail.tenancies || []).length, 0);
-        const openIssues = (iss.issues || []).filter((issue) => issue.status !== 'closed').length;
-        const expiringCompliance = (comp.compliance || []).filter((item) => {
-          if (!item.expiry_date) return false;
-          const daysUntilExpiry = Math.ceil((new Date(item.expiry_date) - new Date()) / (1000 * 60 * 60 * 24));
-          return daysUntilExpiry < 60;
-        }).length;
-        setStats({
-          properties: (pr.properties || []).length,
-          tenancies: totalTenancies,
-          openIssues,
-          expiringCompliance,
-        });
+        setLandlordTenancies(tenancyResult.tenancies || []);
+        setPortfolio(summarizeLandlordPortfolio({
+          properties: pr.properties || [],
+          buildings: buildingResult.buildings || [],
+          tenancies: tenancyResult.tenancies || [],
+          maintenance: maintenanceResult.maintenance_requests || [],
+          inspections: inspectionResult.inspections || [],
+          compliance: comp.compliance || [],
+        }));
+        setActivity(activityResult.activity_logs || []);
+        setNotifications(notificationResult.notifications || []);
+        setTenantTenancies([]);
+      } else {
+        const result = await api('tenant/tenancies');
+        const linkedTenancies = result.tenancies || [];
+        setTenantTenancies(linkedTenancies);
+        setSelectedTenancyId((current) => selectTenantTenancy(linkedTenancies, current)?.id || '');
+        setActivity([]);
+        setNotifications([]);
       }
     } catch (e) { toast.error(e.message); }
     setLoading(false);
   }, [profile?.role]);
   useEffect(() => { loadAll(); loadPlanInfo(); }, [loadAll, loadPlanInfo]);
+  useEffect(() => {
+    refreshMessageConversations();
+    const timer = setInterval(refreshMessageConversations, 30000);
+    return () => clearInterval(timer);
+  }, [refreshMessageConversations]);
+  useEffect(() => {
+    if (profile?.role !== 'landlord') return undefined;
+    let channel = null;
+    let active = true;
+    (async () => {
+      const { data: { session } } = await supabase.auth.getSession();
+      if (!active || !session?.user?.id) return;
+      channel = supabase.channel(`dashboard-notifications-${session.user.id}`)
+        .on('postgres_changes', {
+          event: 'INSERT',
+          schema: 'public',
+          table: 'notifications',
+          filter: `user_id=eq.${session.user.id}`,
+        }, refreshNotifications)
+        .subscribe();
+    })();
+    const timer = setInterval(refreshNotifications, 30000);
+    return () => {
+      active = false;
+      clearInterval(timer);
+      if (channel) supabase.removeChannel(channel);
+    };
+  }, [profile?.role, refreshNotifications]);
+  const propertyHierarchy = buildPropertyHierarchy(properties, buildings);
+  const selectedTenantTenancy = selectTenantTenancy(tenantTenancies, selectedTenancyId);
+  const selectedTenantProperties = selectedTenantTenancy
+    ? selectedTenantTenancy.property_id
+      ? properties.filter((property) => property.id === selectedTenantTenancy.property_id)
+      : selectedTenantTenancy.building_id
+        ? properties.filter((property) => property.building_id === selectedTenantTenancy.building_id)
+        : []
+    : [];
+
+  function navigateToTab(tab, item) {
+    if (tab === 'chat' && item) {
+      const details = item.data || item;
+      setChatTarget({
+        tenancyId: details.tenancy_id || '',
+        participantId: details.participant_id || (profile?.role === 'landlord' ? details.sender_id || '' : ''),
+        requestId: chatTarget.requestId + 1,
+      });
+    }
+    setActiveTab(tab);
+  }
 
   return (
     <div className="min-h-screen bg-slate-50 dark:bg-slate-950">
@@ -3569,6 +5009,11 @@ function Dashboard({ user, profile, onSignOut, loc, updateLoc }) {
           </div>
           <div className="hidden md:flex items-center gap-2">
             <span className="text-sm text-slate-600 dark:text-slate-400 hidden sm:inline">{user.email}</span>
+            {hasMultipleRoles && (
+              <Button variant="outline" size="sm" onClick={switchRole} disabled={switchingRole}>
+                {switchingRole ? 'Switching...' : `Switch to ${profile.role === 'landlord' ? 'tenant' : 'landlord'}`}
+              </Button>
+            )}
             <SettingsDialog loc={loc} onUpdate={updateLoc}/>
             <ThemeToggle/>
             <Button variant="outline" size="sm" onClick={onSignOut}><LogOut className="h-4 w-4 mr-1"/>{t('signOut', lang)}</Button>
@@ -3584,6 +5029,11 @@ function Dashboard({ user, profile, onSignOut, loc, updateLoc }) {
                   <div className="text-sm text-slate-700 dark:text-slate-300 truncate">{user.email}</div>
                   <Badge variant="outline" className="w-fit capitalize">{profile?.role}</Badge>
                   <div className="border-t pt-4 space-y-3">
+                    {hasMultipleRoles && (
+                      <Button variant="outline" className="w-full" onClick={switchRole} disabled={switchingRole}>
+                        {switchingRole ? 'Switching...' : `Switch to ${profile.role === 'landlord' ? 'tenant' : 'landlord'}`}
+                      </Button>
+                    )}
                     <SettingsDialog loc={loc} onUpdate={updateLoc}/>
                     <Button variant="outline" className="w-full" onClick={onSignOut}><LogOut className="h-4 w-4 mr-1"/>{t('signOut', lang)}</Button>
                   </div>
@@ -3626,7 +5076,28 @@ function Dashboard({ user, profile, onSignOut, loc, updateLoc }) {
           )}
         </div>
 
-        <Tabs defaultValue={profile?.role === 'landlord' ? 'dashboard' : 'tenant-dashboard'}>
+        {profile?.role === 'tenant' && (
+          <div className="mb-5 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+            <div>
+              <Label htmlFor="selected-tenant-tenancy">Viewing tenancy</Label>
+              <p className="text-xs text-slate-500">Each property, rent and shared record is scoped to this relationship.</p>
+            </div>
+            {tenantTenancies.length ? (
+              <Select value={selectedTenantTenancy?.id || ''} onValueChange={setSelectedTenancyId}>
+                <SelectTrigger id="selected-tenant-tenancy" className="w-full sm:max-w-md"><SelectValue placeholder="Select a tenancy"/></SelectTrigger>
+                <SelectContent>
+                  {tenantTenancies.map((tenancy) => (
+                    <SelectItem key={tenancy.id} value={tenancy.id}>
+                      {[tenancy.property?.name || tenancy.property?.unit_name || tenancy.building?.name || tenancy.property?.address_line1 || 'Tenancy', tenancy.landlord?.name, tenancy.status].filter(Boolean).join(' · ')}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            ) : <p className="text-sm text-slate-500">No current or historical tenancies are linked to this account.</p>}
+          </div>
+        )}
+
+        <Tabs value={activeTab} onValueChange={setActiveTab}>
           <TabsList className="mb-6 flex-wrap h-auto">
             {profile?.role === 'landlord' ? (
               <>
@@ -3641,12 +5112,13 @@ function Dashboard({ user, profile, onSignOut, loc, updateLoc }) {
                 <TabsTrigger value="inventory"><Bot className="h-4 w-4 mr-2"/>AI Tools</TabsTrigger>
                 <TabsTrigger value="contract"><FileText className="h-4 w-4 mr-2"/>Contract analysis</TabsTrigger>
                 <TabsTrigger value="applications"><Mail className="h-4 w-4 mr-2"/>Applications</TabsTrigger>
+                <TabsTrigger value="notices"><Bell className="h-4 w-4 mr-2"/>Notices</TabsTrigger>
                 <TabsTrigger value="issues"><Wrench className="h-4 w-4 mr-2"/>Issues</TabsTrigger>
                 <TabsTrigger value="damage"><Camera className="h-4 w-4 mr-2"/>Damage comparison</TabsTrigger>
                 <TabsTrigger value="rent"><Calendar className="h-4 w-4 mr-2"/>Rent estimates</TabsTrigger>
                 <TabsTrigger value="copilot"><Bot className="h-4 w-4 mr-2"/>AI Co-Pilot</TabsTrigger>
                 <TabsTrigger value="disputes"><FileText className="h-4 w-4 mr-2"/>Disputes</TabsTrigger>
-                <TabsTrigger value="chat"><MessageSquare className="h-4 w-4 mr-2"/>Messages</TabsTrigger>
+                <TabsTrigger value="chat"><MessageSquare className="h-4 w-4 mr-2"/>Messages{unreadMessageCount > 0 ? <Badge className="ml-2">{unreadMessageCount}</Badge> : null}</TabsTrigger>
                 <TabsTrigger value="notifications"><Bell className="h-4 w-4 mr-2"/>Notifications</TabsTrigger>
                 <TabsTrigger value="audit"><ShieldCheck className="h-4 w-4 mr-2"/>Audit log</TabsTrigger>
                 <TabsTrigger value="settings"><Mail className="h-4 w-4 mr-2"/>Settings</TabsTrigger>
@@ -3656,12 +5128,12 @@ function Dashboard({ user, profile, onSignOut, loc, updateLoc }) {
                 <TabsTrigger value="tenant-dashboard"><Home className="h-4 w-4 mr-2"/>Dashboard</TabsTrigger>
                 <TabsTrigger value="properties"><Building2 className="h-4 w-4 mr-2"/>My Property</TabsTrigger>
                 <TabsTrigger value="tenant-tenancy"><FileText className="h-4 w-4 mr-2"/>My Tenancy</TabsTrigger>
-                <TabsTrigger value="agreements"><FileText className="h-4 w-4 mr-2"/>Agreements</TabsTrigger>
                 <TabsTrigger value="rent-ledger"><Calendar className="h-4 w-4 mr-2"/>My Rent</TabsTrigger>
                 <TabsTrigger value="maintenance"><Wrench className="h-4 w-4 mr-2"/>My Maintenance</TabsTrigger>
                 <TabsTrigger value="documents"><FileText className="h-4 w-4 mr-2"/>My Documents</TabsTrigger>
+                <TabsTrigger value="notices"><Bell className="h-4 w-4 mr-2"/>My Notices</TabsTrigger>
                 <TabsTrigger value="tenant-inventory"><Camera className="h-4 w-4 mr-2"/>My Inventory</TabsTrigger>
-                <TabsTrigger value="chat"><MessageSquare className="h-4 w-4 mr-2"/>Messages</TabsTrigger>
+                <TabsTrigger value="chat"><MessageSquare className="h-4 w-4 mr-2"/>Messages{unreadMessageCount > 0 ? <Badge className="ml-2">{unreadMessageCount}</Badge> : null}</TabsTrigger>
                 <TabsTrigger value="notifications"><Bell className="h-4 w-4 mr-2"/>Notifications</TabsTrigger>
                 <TabsTrigger value="profile"><Mail className="h-4 w-4 mr-2"/>My Profile</TabsTrigger>
               </>
@@ -3669,15 +5141,24 @@ function Dashboard({ user, profile, onSignOut, loc, updateLoc }) {
           </TabsList>
           {profile?.role === 'landlord' && (
             <TabsContent value="dashboard">
-              <div className="grid grid-cols-2 md:grid-cols-4 gap-3 mb-6">
-                <StatCard icon={Building2} label={t('properties', lang)} value={stats.properties} color="bg-blue-100 text-brand-600"/>
-                <StatCard icon={Home} label={t('activeTenancies', lang)} value={stats.tenancies} color="bg-indigo-100 text-indigo-600"/>
-                <StatCard icon={Wrench} label={t('openIssues', lang)} value={stats.openIssues} color="bg-emerald-100 text-emerald-600"/>
-                <StatCard icon={ShieldCheck} label={t('expiringIn60', lang)} value={stats.expiringCompliance} color="bg-rose-100 text-rose-600"/>
-              </div>
+              {loading ? <div className="flex justify-center py-12"><Loader2 className="h-5 w-5 animate-spin"/></div> : (
+                <LandlordOverview
+                  portfolio={portfolio}
+                  properties={properties}
+                  buildings={buildings}
+                  activity={activity}
+                  notifications={notifications}
+                  conversations={messageConversations}
+                  onOpenTenancies={() => setActiveTab('tenancies')}
+                  onOpenMessages={() => setActiveTab('chat')}
+                  loc={loc}
+                />
+              )}
             </TabsContent>
           )}
           <TabsContent value="properties">
+            {profile?.role === 'tenant' ? <TenantPropertyPanel api={api} tenancy={selectedTenantTenancy}/> : (
+            <>
             <div className="flex items-center justify-between mb-4">
               <h2 className="text-lg font-semibold">{profile?.role === 'tenant' ? 'My Property' : t('properties', lang)}</h2>
               {profile?.role === 'landlord' && (
@@ -3689,15 +5170,60 @@ function Dashboard({ user, profile, onSignOut, loc, updateLoc }) {
             </div>
             {loading ? (
               <div className="flex items-center justify-center py-12 text-slate-500"><Loader2 className="h-5 w-5 animate-spin mr-2"/>Loading...</div>
-            ) : properties.length === 0 ? (
+            ) : properties.length === 0 && !(profile?.role === 'landlord' && buildings.length > 0) ? (
               <Card><CardContent className="py-12 text-center text-slate-500">
                 <Building2 className="h-12 w-12 mx-auto mb-3 text-slate-300"/>
                 <p>{profile?.role === 'landlord' ? 'No properties yet. Add your first one above.' : 'You have no linked property yet. Ask your landlord to add you to a tenancy.'}</p>
               </CardContent></Card>
+            ) : profile?.role === 'landlord' ? (
+              <div className="space-y-6">
+                {propertyHierarchy.standaloneProperties.length > 0 && (
+                  <section>
+                    <h3 className="mb-3 text-sm font-semibold text-slate-700 dark:text-slate-300">Standalone properties</h3>
+                    <div className="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-3">
+                      {propertyHierarchy.standaloneProperties.map((property) => (
+                        <PropertyCard key={property.id} property={property} onChanged={loadAll} loc={loc} profile={profile}/>
+                      ))}
+                    </div>
+                  </section>
+                )}
+                {propertyHierarchy.buildings.map((building) => (
+                  <section key={building.id} className="rounded-xl border bg-white p-4 dark:bg-slate-900">
+                    <h3 className="mb-3 font-semibold">{building.name || building.address_line1}</h3>
+                    <p className="mb-3 text-xs text-slate-500">{building.address_line1}{building.city ? ` · ${building.city}` : ''}{building.postcode ? ` · ${building.postcode}` : ''}</p>
+                    {building.units.length > 0 ? (
+                      <div className="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-3">
+                        {building.units.map((property) => (
+                          <PropertyCard
+                            key={property.id}
+                            property={property}
+                            onChanged={loadAll}
+                            loc={loc}
+                            profile={profile}
+                            duplicateUnitLabel={hasDuplicateUnitLabel(building.units, property.unit_name || property.name, property.id)}
+                          />
+                        ))}
+                      </div>
+                    ) : <p className="text-sm text-slate-500">No active flats or units yet.</p>}
+                  </section>
+                ))}
+                {propertyHierarchy.orphanedUnits.length > 0 && (
+                  <section className="rounded border border-amber-300 bg-amber-50 p-4 text-sm text-amber-900">
+                    <h3 className="mb-3 font-semibold">Units with an unavailable parent building</h3>
+                    <div className="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-3">
+                      {propertyHierarchy.orphanedUnits.map((property) => (
+                        <PropertyCard key={property.id} property={property} onChanged={loadAll} loc={loc} profile={profile}/>
+                      ))}
+                    </div>
+                  </section>
+                )}
+              </div>
             ) : (
               <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
                 {properties.map((property) => <PropertyCard key={property.id} property={property} onChanged={loadAll} loc={loc} profile={profile}/>)}
               </div>
+            )}
+            </>
             )}
           </TabsContent>
 
@@ -3723,29 +5249,43 @@ function Dashboard({ user, profile, onSignOut, loc, updateLoc }) {
           <TabsContent value="copilot"><AICoPilot loc={loc} api={api}/></TabsContent>
           <TabsContent value="disputes"><AIDisputeBuilder properties={properties} loc={loc} api={api}/></TabsContent>
           <TabsContent value="applications"><ApplicationsTab api={api} profile={profile} properties={properties} /></TabsContent>
-          <TabsContent value="chat"><ChatTab api={api} profile={profile} properties={properties} /></TabsContent>
-          <TabsContent value="notifications"><NotificationsTab api={api}/></TabsContent>
-          <TabsContent value="tenant-dashboard"><TenantPersonalDashboard api={api}/></TabsContent>
+          <TabsContent value="notices">
+            <NoticesTab api={api} profile={profile} tenancies={profile?.role === 'landlord'
+              ? landlordTenancies
+              : tenantTenancies} />
+          </TabsContent>
+          <TabsContent value="chat"><ChatTab
+            key={chatTarget.requestId}
+            api={api}
+            profile={profile}
+            initialTenancyId={chatTarget.tenancyId}
+            initialParticipantId={chatTarget.participantId}
+            onConversationsChange={setMessageConversations}
+          /></TabsContent>
+          <TabsContent value="notifications"><NotificationsTab api={api} role={profile?.role} onNavigate={navigateToTab}/></TabsContent>
+          <TabsContent value="tenant-dashboard">
+            {selectedTenantTenancy ? <TenantPersonalDashboard api={api} tenancy={selectedTenantTenancy} messageConversations={messageConversations} onNavigate={navigateToTab}/> : <Card><CardContent className="py-12 text-center text-slate-500">Your tenant dashboard will appear when a landlord links an active or historical tenancy to your account.</CardContent></Card>}
+          </TabsContent>
           <TabsContent value="tenant-tenancy">
-            <div className="space-y-6">
-              <TenantTenanciesPanel api={api}/>
-            </div>
+            <TenantTenanciesPanel tenancy={selectedTenantTenancy} onNavigate={navigateToTab}/>
           </TabsContent>
           {profile?.role === 'tenant' && (
-            <TabsContent value="agreements">
-              <AgreementWorkflow api={api} profile={profile} properties={properties}/>
+            <TabsContent value="tenant-agreements">
+              <div className="mb-3"><Button size="sm" variant="outline" onClick={() => setActiveTab('tenant-tenancy')}>Back to My Tenancy</Button></div>
+              <AgreementWorkflow api={api} profile={profile} properties={selectedTenantProperties} tenantTenancyId={selectedTenantTenancy?.id}/>
             </TabsContent>
           )}
-          {profile?.role === 'tenant' && <TabsContent value="tenant-inventory"><TenantInventoriesTab api={api}/></TabsContent>}
+          {profile?.role === 'tenant' && <TabsContent value="tenant-inventory"><TenantInventoriesTab api={api} tenancyId={selectedTenantTenancy?.id}/></TabsContent>}
           <TabsContent value="rent-ledger">
             <div className="space-y-4">
-              <RentLedgerTab api={api}/>
-              <ReceiptsTab api={api} profile={profile}/>
-              <PaymentsTab api={api} profile={profile} properties={properties}/>
+              <RentLedgerTab api={api} role={profile?.role} tenancyId={selectedTenantTenancy?.id}/>
+              <DepositsTab api={api} profile={profile} tenancyId={selectedTenantTenancy?.id}/>
+              <ReceiptsTab api={api} profile={profile} tenancyId={selectedTenantTenancy?.id}/>
+              <PaymentsTab api={api} profile={profile} properties={properties} tenancyId={selectedTenantTenancy?.id} tenantTenancies={tenantTenancies}/>
             </div>
           </TabsContent>
-          <TabsContent value="documents"><DocumentsTab api={api} profile={profile} properties={properties} /></TabsContent>
-          <TabsContent value="maintenance"><MaintenanceTab api={api} profile={profile} properties={properties} /></TabsContent>
+          <TabsContent value="documents"><DocumentsTab api={api} profile={profile} properties={profile?.role === 'tenant' ? selectedTenantProperties : properties} tenantTenancyId={selectedTenantTenancy?.id}/></TabsContent>
+          <TabsContent value="maintenance"><MaintenanceTab api={api} profile={profile} properties={profile?.role === 'tenant' ? selectedTenantProperties : properties} tenancyId={selectedTenantTenancy?.id} tenancy={selectedTenantTenancy}/></TabsContent>
           {profile?.role === 'tenant' && <TabsContent value="profile"><ProfileTab api={api} profile={profile} /></TabsContent>}
           {profile?.role === 'landlord' && <TabsContent value="settings"><ProfileTab api={api} profile={profile} /></TabsContent>}
           <TabsContent value="issues"><IssuesTab properties={properties} profile={profile}/></TabsContent>
@@ -3776,33 +5316,91 @@ function Dashboard({ user, profile, onSignOut, loc, updateLoc }) {
   );
 }
 
-function DocumentsTab({ api, profile, properties }) {
+function DocumentsTab({ api, profile, properties, tenantTenancyId }) {
   const [documents, setDocuments] = useState([]);
+  const [tenancies, setTenancies] = useState([]);
+  const [filterTenancyId, setFilterTenancyId] = useState(tenantTenancyId || '');
   const [loading, setLoading] = useState(true);
   const [form, setForm] = useState({
     name: '',
-    document_type: 'id_card',
+    document_type: 'other',
     property_id: '',
     tenancy_id: '',
+    room_id: '',
+    communal_area_id: '',
     description: '',
     raw_text: '',
-    shared_with_tenant: false,
   });
   const [file, setFile] = useState(null);
   const [saving, setSaving] = useState(false);
   const [metadata, setMetadata] = useState(null);
+  const [rooms, setRooms] = useState([]);
+  const [communalAreas, setCommunalAreas] = useState([]);
+  const [shareDrafts, setShareDrafts] = useState({});
+  const [actionInProgress, setActionInProgress] = useState({});
+  const uploadRequestId = useRef(null);
+
+  const loadTenancies = useCallback(async () => {
+    try {
+      const path = profile?.role === 'tenant' ? 'tenant/tenancies' : 'tenancies';
+      const result = await api(path);
+      setTenancies(result.tenancies || []);
+    } catch (err) {
+      toast.error(err.message);
+    }
+  }, [api, profile?.role]);
+
+  useEffect(() => { loadTenancies(); }, [loadTenancies]);
+
+  useEffect(() => {
+    if (tenantTenancyId) setFilterTenancyId(tenantTenancyId);
+  }, [tenantTenancyId]);
+
+  useEffect(() => {
+    if (profile?.role === 'tenant' && tenantTenancyId) {
+      setForm((current) => current.tenancy_id
+        ? current
+        : { ...current, tenancy_id: tenantTenancyId });
+    }
+  }, [profile?.role, tenantTenancyId]);
+
+  useEffect(() => {
+    let active = true;
+    async function loadAssociations() {
+      if (!form.property_id) {
+        setRooms([]);
+        setCommunalAreas([]);
+        return;
+      }
+      try {
+        const [roomResult, areaResult] = await Promise.all([
+          api(`rooms?property_id=${encodeURIComponent(form.property_id)}`),
+          api(`communal-areas?property_id=${encodeURIComponent(form.property_id)}`),
+        ]);
+        if (active) {
+          setRooms((roomResult.rooms || []).filter((room) => room.property_id === form.property_id));
+          setCommunalAreas(areaResult.communal_areas || []);
+        }
+      } catch (err) {
+        if (active) toast.error(err.message);
+      }
+    }
+    loadAssociations();
+    return () => { active = false; };
+  }, [api, form.property_id]);
 
   const loadDocuments = useCallback(async () => {
     setLoading(true);
     try {
-      const result = await api('documents');
+      const path = filterTenancyId ? `documents?tenancy_id=${encodeURIComponent(filterTenancyId)}` : 'documents';
+      const result = await api(path);
       setDocuments(result.documents || []);
     } catch (err) {
       toast.error(err.message);
     } finally {
       setLoading(false);
     }
-  }, [api]);
+  }, [api, filterTenancyId]);
 
   useEffect(() => { loadDocuments(); }, [loadDocuments]);
 
@@ -3811,21 +5409,48 @@ function DocumentsTab({ api, profile, properties }) {
       toast.error('Name and file are required.');
       return;
     }
+    if (file.size > MAX_DOCUMENT_SIZE_BYTES) {
+      toast.error(MAX_DOCUMENT_SIZE_ERROR);
+      return;
+    }
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    const fileValidationError = validateDocumentUpload({ mimeType: file.type, size: file.size, bytes });
+    if (fileValidationError) {
+      toast.error(fileValidationError);
+      return;
+    }
+    if (profile?.role === 'tenant' && !form.tenancy_id) {
+      toast.error('Select the tenancy this document belongs to.');
+      return;
+    }
     setSaving(true);
     try {
+      if (!uploadRequestId.current) uploadRequestId.current = crypto.randomUUID();
       const uploaded = await uploadToBucket('documents', file);
-      await api('documents', {
+      const result = await api('documents', {
         method: 'POST',
         body: JSON.stringify({
           ...form,
           file_path: uploaded.path,
+          original_filename: sanitizeOriginalFilename(file.name),
+          request_id: uploadRequestId.current,
         }),
       });
-      toast.success('Document uploaded successfully');
+      uploadRequestId.current = null;
+      toast.success(result.duplicate ? 'This document upload was already saved.' : 'Document uploaded privately.');
       setFile(null);
-      setForm({ name: '', document_type: 'id_card', property_id: '', tenancy_id: '', description: '', raw_text: '', shared_with_tenant: false });
+      setForm({
+        name: '',
+        document_type: 'other',
+        property_id: '',
+        tenancy_id: profile?.role === 'tenant' ? filterTenancyId : '',
+        room_id: '',
+        communal_area_id: '',
+        description: '',
+        raw_text: '',
+      });
       setMetadata(null);
-      loadDocuments();
+      await loadDocuments();
     } catch (err) {
       toast.error(err.message);
     } finally {
@@ -3855,12 +5480,12 @@ function DocumentsTab({ api, profile, properties }) {
 
   async function reviewDocument(documentId, reviewStatus, reviewComment = '') {
     try {
-      await api(`documents/${documentId}`, {
+      await api(`documents/${documentId}/review`, {
         method: 'PATCH',
         body: JSON.stringify({ review_status: reviewStatus, review_comment: reviewComment }),
       });
-      toast.success(reviewStatus === 'approved' ? 'Document approved' : 'Document review updated');
-      loadDocuments();
+      toast.success(reviewStatus === 'approved' ? 'Document approved' : 'Document review recorded');
+      await loadDocuments();
     } catch (err) {
       toast.error(err.message);
     }
@@ -3869,71 +5494,263 @@ function DocumentsTab({ api, profile, properties }) {
   async function replaceDocument(documentId, replacementFile) {
     if (!replacementFile) return;
     try {
+      const bytes = new Uint8Array(await replacementFile.arrayBuffer());
+      const fileValidationError = validateDocumentUpload({
+        mimeType: replacementFile.type,
+        size: replacementFile.size,
+        bytes,
+      });
+      if (fileValidationError) throw new Error(fileValidationError);
       const uploaded = await uploadToBucket('documents', replacementFile);
       await api(`documents/${documentId}`, {
         method: 'PATCH',
-        body: JSON.stringify({ file_path: uploaded.path }),
+        body: JSON.stringify({
+          file_path: uploaded.path,
+          original_filename: sanitizeOriginalFilename(replacementFile.name),
+        }),
       });
       toast.success('Replacement submitted for review');
-      loadDocuments();
+      await loadDocuments();
     } catch (err) {
       toast.error(err.message);
     }
   }
 
+  function setShareDraft(documentId, update) {
+    setShareDrafts((current) => ({
+      ...current,
+      [documentId]: { ...(current[documentId] || { tenancy_id: '', recipient_ids: [] }), ...update },
+    }));
+  }
+
+  async function shareDocument(documentId, tenancyId, recipientIds) {
+    setActionInProgress((current) => ({ ...current, [documentId]: true }));
+    try {
+      await api(`documents/${documentId}/share`, {
+        method: 'POST',
+        body: JSON.stringify({ tenancy_id: tenancyId, recipient_ids: recipientIds }),
+      });
+      toast.success('Document shared with the selected occupants.');
+      await loadDocuments();
+    } catch (err) {
+      toast.error(err.message);
+    } finally {
+      setActionInProgress((current) => ({ ...current, [documentId]: false }));
+    }
+  }
+
+  async function submitDocument(documentId, tenancyId) {
+    setActionInProgress((current) => ({ ...current, [documentId]: true }));
+    try {
+      await api(`documents/${documentId}/share`, {
+        method: 'POST',
+        body: JSON.stringify({ tenancy_id: tenancyId }),
+      });
+      toast.success('Document submitted to the linked landlord for review.');
+      await loadDocuments();
+    } catch (err) {
+      toast.error(err.message);
+    } finally {
+      setActionInProgress((current) => ({ ...current, [documentId]: false }));
+    }
+  }
+
+  async function revokeShare(documentId, shareId) {
+    setActionInProgress((current) => ({ ...current, [documentId]: true }));
+    try {
+      await api(`documents/${documentId}/revoke`, {
+        method: 'POST',
+        body: JSON.stringify({ share_id: shareId }),
+      });
+      toast.success('Sharing revoked. The history is retained.');
+      await loadDocuments();
+    } catch (err) {
+      toast.error(err.message);
+    } finally {
+      setActionInProgress((current) => ({ ...current, [documentId]: false }));
+    }
+  }
+
+  async function updateDocument(documentId, fields) {
+    try {
+      await api(`documents/${documentId}`, { method: 'PATCH', body: JSON.stringify(fields) });
+      toast.success('Document details updated.');
+      await loadDocuments();
+    } catch (err) {
+      toast.error(err.message);
+    }
+  }
+
+  async function downloadDocument(documentId) {
+    const popup = window.open('', '_blank');
+    if (!popup) {
+      toast.error('Allow pop-ups to download this private document.');
+      return;
+    }
+    popup.opener = null;
+    try {
+      const result = await api(`documents/${documentId}/download`);
+      popup.location.href = result.file_url;
+    } catch (err) {
+      popup.close();
+      toast.error(err.message);
+    }
+  }
+
+  async function downloadDocumentVersion(documentId, versionNumber) {
+    const popup = window.open('', '_blank');
+    if (!popup) {
+      toast.error('Allow pop-ups to download this private document version.');
+      return;
+    }
+    popup.opener = null;
+    try {
+      const result = await api(`documents/${documentId}/versions/${versionNumber}/download`);
+      popup.location.href = result.file_url;
+    } catch (err) {
+      popup.close();
+      toast.error(err.message);
+    }
+  }
+
+  function tenancyLabel(tenancy) {
+    const occupantNames = (tenancy.occupants || [])
+      .map((occupant) => occupant.name || [occupant.first_name, occupant.last_name].filter(Boolean).join(' '))
+      .filter(Boolean);
+    const place = tenancy.property?.name || tenancy.property?.unit_name || tenancy.property?.address_line1
+      || tenancy.building?.name || tenancy.building?.address_line1 || tenancy.property_label || tenancy.building_label;
+    return [place, occupantNames.join(', ')].filter(Boolean).join(' — ') || `Tenancy ${tenancy.id.slice(0, 8)}`;
+  }
+
+  function shareableTenancies(document) {
+    return tenancies.filter((tenancy) => {
+      if (document.tenancy_id && tenancy.id !== document.tenancy_id) return false;
+      if (document.property_id && tenancy.property_id !== document.property_id
+        && !(document.building_id && (
+          tenancy.building_id === document.building_id
+          || tenancy.property?.building_id === document.building_id
+        ))) return false;
+      return true;
+    });
+  }
+
+  function sharedStatus(document) {
+    return (document.shares || []).some((share) => !share.revoked_at);
+  }
+
+  const availableProperties = profile?.role === 'tenant'
+    ? [...new Map(tenancies.map((tenancy) => tenancy.property).filter(Boolean).map((property) => [property.id, property])).values()]
+    : properties;
+
   return (
     <Card>
       <CardHeader>
         <CardTitle>Document vault</CardTitle>
-        <CardDescription>Store tenancy documents, ID, proof of income and certificates in one place.</CardDescription>
+        <CardDescription>Uploads stay private until you deliberately share or submit them.</CardDescription>
       </CardHeader>
       <CardContent className="space-y-4">
+        {tenancies.length > 1 && (
+          <div>
+            <Label>Showing documents for</Label>
+            <Select value={filterTenancyId || 'all'} onValueChange={(value) => setFilterTenancyId(value === 'all' ? '' : value)}>
+              <SelectTrigger><SelectValue /></SelectTrigger>
+              <SelectContent>
+                <SelectItem value="all">All linked tenancies</SelectItem>
+                {tenancies.map((tenancy) => <SelectItem key={tenancy.id} value={tenancy.id}>{tenancyLabel(tenancy)}</SelectItem>)}
+              </SelectContent>
+            </Select>
+          </div>
+        )}
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
           <div>
             <Label>Name</Label>
-            <Input value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} placeholder="e.g. Passport, Payslip" />
+            <Input maxLength={160} value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} placeholder="e.g. Gas safety record, Passport" />
           </div>
           <div>
-            <Label>Type</Label>
+            <Label>Category</Label>
             <Select value={form.document_type} onValueChange={(value) => setForm({ ...form, document_type: value })}>
               <SelectTrigger><SelectValue /></SelectTrigger>
               <SelectContent>
-                <SelectItem value="id_card">ID document</SelectItem>
-                <SelectItem value="income_proof">Income proof</SelectItem>
-                <SelectItem value="tenancy_agreement">Tenancy agreement</SelectItem>
-                <SelectItem value="certificate">Certificate</SelectItem>
-                <SelectItem value="other">Other</SelectItem>
+                {DOCUMENT_CATEGORIES.map((category) => (
+                  <SelectItem key={category} value={category}>{category.replace(/_/g, ' ')}</SelectItem>
+                ))}
               </SelectContent>
             </Select>
           </div>
         </div>
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          <div>
+            <Label>Tenancy association</Label>
+            <Select value={profile?.role === 'landlord' ? (form.tenancy_id || 'none') : form.tenancy_id} onValueChange={(value) => setForm({
+              ...form,
+              tenancy_id: value === 'none' ? '' : value,
+              property_id: value === 'none' ? form.property_id : (tenancies.find((item) => item.id === value)?.property_id || form.property_id),
+              room_id: '',
+            })}>
+              <SelectTrigger><SelectValue placeholder="Optional tenancy" /></SelectTrigger>
+              <SelectContent>
+                {profile?.role === 'landlord' && <SelectItem value="none">No tenancy association</SelectItem>}
+                {tenancies.map((tenancy) => <SelectItem key={tenancy.id} value={tenancy.id}>{tenancyLabel(tenancy)}</SelectItem>)}
+              </SelectContent>
+            </Select>
+          </div>
           <div>
             <Label>Property</Label>
             <Select value={form.property_id} onValueChange={(value) => setForm({ ...form, property_id: value })}>
               <SelectTrigger><SelectValue placeholder="Optional property" /></SelectTrigger>
               <SelectContent>
-                {properties.map((p) => <SelectItem key={p.id} value={p.id}>{p.address_line1}</SelectItem>)}
+                {availableProperties.map((p) => <SelectItem key={p.id} value={p.id}>{p.name || p.unit_name || p.address_line1}</SelectItem>)}
               </SelectContent>
             </Select>
           </div>
-          <div>
-            <Label>Tenancy ID</Label>
-            <Input value={form.tenancy_id} onChange={(e) => setForm({ ...form, tenancy_id: e.target.value })} placeholder="Optional tenancy ID" />
-          </div>
         </div>
+        {form.property_id && (
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            <div>
+              <Label>Assigned room (optional)</Label>
+              <Select value={form.room_id || 'none'} onValueChange={(value) => setForm({ ...form, room_id: value === 'none' ? '' : value, communal_area_id: '' })}>
+                <SelectTrigger><SelectValue placeholder="Whole property or room" /></SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="none">Whole property</SelectItem>
+                  {rooms.map((room) => <SelectItem key={room.id} value={room.id}>{room.name}</SelectItem>)}
+                </SelectContent>
+              </Select>
+            </div>
+            {communalAreas.length > 0 && (
+              <div>
+                <Label>Communal area (optional)</Label>
+                <Select value={form.communal_area_id || 'none'} onValueChange={(value) => setForm({ ...form, communal_area_id: value === 'none' ? '' : value, room_id: '' })}>
+                  <SelectTrigger><SelectValue placeholder="No communal area" /></SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="none">No communal area</SelectItem>
+                    {communalAreas.map((area) => <SelectItem key={area.id} value={area.id}>{area.name}</SelectItem>)}
+                  </SelectContent>
+                </Select>
+              </div>
+            )}
+          </div>
+        )}
         <div>
           <Label>File</Label>
-          <Input type="file" accept="application/pdf,image/*,text/plain" onChange={(e) => setFile(e.target.files?.[0] || null)} />
+          <Input type="file" accept="application/pdf,image/jpeg,image/png,image/webp,text/plain" onChange={(e) => {
+            const selectedFile = e.target.files?.[0] || null;
+            if (selectedFile?.size > MAX_DOCUMENT_SIZE_BYTES) {
+              setFile(null);
+              e.target.value = '';
+              toast.error(MAX_DOCUMENT_SIZE_ERROR);
+              return;
+            }
+            setFile(selectedFile);
+          }} />
+          <p className="mt-1 text-xs text-slate-500">Accepted formats: PDF, JPG/JPEG, PNG, WebP and TXT. Maximum file size: 20 MB per file.</p>
         </div>
         <div>
-          <Label>Description or pasted text</Label>
-          <Textarea rows={4} value={form.description} onChange={(e) => setForm({ ...form, description: e.target.value })} placeholder="Optional notes about the document" />
+          <Label>Description or notes</Label>
+          <Textarea rows={3} maxLength={5000} value={form.description} onChange={(e) => setForm({ ...form, description: e.target.value })} placeholder="Optional document description" />
         </div>
-        {profile?.role === 'landlord' && <label className="flex items-start gap-2 text-sm"><input type="checkbox" checked={form.shared_with_tenant} onChange={(event) => setForm({ ...form, shared_with_tenant: event.target.checked })}/><span>Share this document with the associated tenant</span></label>}
         <div>
-          <Label>Raw text for AI extraction</Label>
-          <Textarea rows={3} value={form.raw_text} onChange={(e) => setForm({ ...form, raw_text: e.target.value })} placeholder="Paste receipt content, ID text or income proof text" />
+          <Label>Text for AI extraction (optional)</Label>
+          <Textarea rows={3} value={form.raw_text} onChange={(e) => setForm({ ...form, raw_text: e.target.value })} placeholder="Paste document text to extract metadata" />
           <Button onClick={extractMetadata} disabled={saving} className="mt-3 bg-brand-500 hover:bg-brand-600 text-white">Extract metadata</Button>
         </div>
         <div className="flex gap-3 flex-wrap">
@@ -3957,17 +5774,32 @@ function DocumentsTab({ api, profile, properties }) {
                   <div className="flex flex-wrap items-center justify-between gap-3">
                     <div>
                       <div className="font-semibold text-slate-900">{doc.name}</div>
-                      <div className="text-xs text-slate-500">{doc.document_type || 'Document'}</div>
+                      <div className="text-xs text-slate-500">{(doc.document_type || 'other').replace(/_/g, ' ')}{doc.original_filename ? ` · ${doc.original_filename}` : ''}</div>
                     </div>
-                    <a href={doc.file_url} target="_blank" rel="noreferrer" className="text-sm text-brand-600 hover:underline">Download</a>
+                    {doc.file_url && <Button size="sm" variant="link" onClick={() => downloadDocument(doc.id)}>Download</Button>}
                   </div>
                   {doc.description ? <div className="mt-2 text-sm text-slate-600">{doc.description}</div> : null}
+                  <div className="mt-2 text-xs text-slate-500">
+                    {doc.property_id ? `Property: ${availableProperties.find((property) => property.id === doc.property_id)?.name || availableProperties.find((property) => property.id === doc.property_id)?.address_line1 || 'Associated property'}` : null}
+                    {doc.tenancy_id ? ` · Tenancy: ${tenancyLabel(tenancies.find((item) => item.id === doc.tenancy_id) || { id: doc.tenancy_id })}` : null}
+                    {doc.room_id ? ` · Room: ${rooms.find((room) => room.id === doc.room_id)?.name || 'Assigned room'}` : null}
+                  </div>
                   <div className="mt-2 flex flex-wrap items-center gap-2 text-xs">
-                    <Badge variant="outline">Review: {doc.review_status || 'approved'}</Badge>
-                    {doc.shared_with_tenant && <Badge variant="outline">Shared</Badge>}
+                    <Badge variant="outline">{doc.archived_at ? 'Archived' : sharedStatus(doc) ? 'Shared / submitted' : 'Private'}</Badge>
+                    <Badge variant="outline">
+                      {profile?.role === 'landlord' && doc.user_id === profile?.id
+                        ? 'Review: not required'
+                        : profile?.role === 'tenant' && doc.user_id === profile?.id
+                          && doc.review_status === 'pending_review' && !sharedStatus(doc)
+                          ? 'Review: not submitted'
+                          : `Review: ${(doc.review_status || 'approved').replace(/_/g, ' ')}`}
+                    </Badge>
+                    <Badge variant="outline">Version {doc.version || 1}</Badge>
+                    <span>Created {doc.created_at ? new Date(doc.created_at).toLocaleDateString() : '—'}</span>
+                    {doc.updated_at && <span>Updated {new Date(doc.updated_at).toLocaleDateString()}</span>}
                   </div>
                   {doc.review_comment && <div className="mt-2 text-sm text-red-700">{doc.review_comment}</div>}
-                  {profile?.role === 'landlord' && (
+                  {profile?.role === 'landlord' && doc.user_id !== profile?.id && !doc.archived_at && (
                     <div className="mt-3 flex flex-wrap gap-2">
                       <Button size="sm" onClick={() => reviewDocument(doc.id, 'approved')} className="bg-emerald-600 hover:bg-emerald-700 text-white">Approve</Button>
                       <Button size="sm" variant="outline" onClick={() => {
@@ -3980,11 +5812,118 @@ function DocumentsTab({ api, profile, properties }) {
                       }}>Request replacement</Button>
                     </div>
                   )}
-                  {profile?.role === 'tenant' && ['rejected', 'replacement_requested'].includes(doc.review_status) && (
+                  {profile?.role === 'tenant' && doc.user_id === profile?.id
+                    && ['rejected', 'replacement_requested'].includes(doc.review_status) && (
                     <div className="mt-3">
                       <Label>Replacement file</Label>
-                      <Input type="file" accept="application/pdf,image/*,text/plain" onChange={(event) => replaceDocument(doc.id, event.target.files?.[0])} />
+                      <Input type="file" accept="application/pdf,image/jpeg,image/png,image/webp,text/plain" onChange={(event) => replaceDocument(doc.id, event.target.files?.[0])} />
                     </div>
+                  )}
+                  {!doc.archived_at && profile?.role === 'landlord' && doc.user_id === profile?.id && (
+                    <div className="mt-4 rounded-lg border p-3">
+                      <div className="text-sm font-medium">Share with selected occupants</div>
+                      {(doc.shares || []).filter((share) => share.recipient_role === 'tenant').map((share) => {
+                        const tenancy = tenancies.find((item) => item.id === share.tenancy_id);
+                        const occupant = tenancy?.occupants?.find((item) => item.user_id === share.recipient_id);
+                        return (
+                          <div key={share.id} className="mt-2 flex items-center justify-between gap-2 text-xs">
+                            <span>{occupant?.name || occupant?.email || 'Tenant'} · {share.revoked_at ? 'Revoked' : 'Shared'}</span>
+                            {!share.revoked_at && <Button size="sm" variant="outline" disabled={actionInProgress[doc.id]} onClick={() => revokeShare(doc.id, share.id)}>Revoke</Button>}
+                          </div>
+                        );
+                      })}
+                      <div className="mt-3 grid grid-cols-1 gap-2">
+                        <Select
+                          value={shareDrafts[doc.id]?.tenancy_id || ''}
+                          onValueChange={(value) => setShareDraft(doc.id, { tenancy_id: value, recipient_ids: [] })}
+                        >
+                          <SelectTrigger><SelectValue placeholder="Choose a linked tenancy" /></SelectTrigger>
+                          <SelectContent>
+                            {shareableTenancies(doc).map((tenancy) => <SelectItem key={tenancy.id} value={tenancy.id}>{tenancyLabel(tenancy)}</SelectItem>)}
+                          </SelectContent>
+                        </Select>
+                        {(tenancies.find((item) => item.id === shareDrafts[doc.id]?.tenancy_id)?.occupants || [])
+                          .filter((occupant) => occupant.user_id)
+                          .map((occupant) => {
+                            const selected = shareDrafts[doc.id]?.recipient_ids || [];
+                            return (
+                              <label key={occupant.id} className="flex items-center gap-2 text-sm">
+                                <input
+                                  type="checkbox"
+                                  checked={selected.includes(occupant.user_id)}
+                                  onChange={(event) => setShareDraft(doc.id, {
+                                    recipient_ids: event.target.checked
+                                      ? [...selected, occupant.user_id]
+                                      : selected.filter((id) => id !== occupant.user_id),
+                                  })}
+                                />
+                                {occupant.name || occupant.email}
+                              </label>
+                            );
+                          })}
+                        <Button
+                          size="sm"
+                          disabled={actionInProgress[doc.id] || !shareDrafts[doc.id]?.tenancy_id || !shareDrafts[doc.id]?.recipient_ids?.length}
+                          onClick={() => shareDocument(doc.id, shareDrafts[doc.id].tenancy_id, shareDrafts[doc.id].recipient_ids)}
+                        >
+                          Share document
+                        </Button>
+                      </div>
+                    </div>
+                  )}
+                  {!doc.archived_at && profile?.role === 'tenant' && doc.user_id === profile?.id && (
+                    <div className="mt-3">
+                      {(doc.shares || []).filter((share) => share.recipient_role === 'landlord').map((share) => (
+                        <div key={share.id} className="mt-2 flex items-center justify-between gap-2 text-xs">
+                          <span>{share.revoked_at ? 'Submission access revoked' : 'Submitted to linked landlord'} · {new Date(share.shared_at).toLocaleDateString()}</span>
+                          {!share.revoked_at && <Button size="sm" variant="outline" disabled={actionInProgress[doc.id]} onClick={() => revokeShare(doc.id, share.id)}>Revoke submission</Button>}
+                        </div>
+                      ))}
+                      {!(doc.shares || []).some((share) => share.recipient_role === 'landlord' && !share.revoked_at)
+                        && tenancies.some((tenancy) => tenancy.id === (doc.tenancy_id || filterTenancyId)) && (
+                        <Button
+                          size="sm"
+                          className="mt-2"
+                          disabled={actionInProgress[doc.id]}
+                          onClick={() => submitDocument(doc.id, doc.tenancy_id || filterTenancyId)}
+                        >
+                          Submit to linked landlord for review
+                        </Button>
+                      )}
+                    </div>
+                  )}
+                  {!doc.archived_at && (doc.user_id === profile?.id || doc.owner_id === profile?.id) && (
+                    <div className="mt-3 flex flex-wrap gap-2">
+                      <Button size="sm" variant="outline" onClick={() => {
+                        const name = window.prompt('Document name', doc.name);
+                        if (name !== null && name.trim() && name.trim() !== doc.name) updateDocument(doc.id, { name: name.trim() });
+                      }}>Rename</Button>
+                      <Button size="sm" variant="outline" onClick={() => {
+                        const description = window.prompt('Description or notes', doc.description || '');
+                        if (description !== null && description !== (doc.description || '')) updateDocument(doc.id, { description });
+                      }}>Edit description</Button>
+                    </div>
+                  )}
+                  {(doc.review_history?.length > 0 || doc.versions?.length > 0 || doc.activity?.length > 0) && (
+                    <details className="mt-3 text-xs text-slate-600">
+                      <summary className="cursor-pointer font-medium">Document history</summary>
+                      {doc.review_history?.map((entry) => (
+                        <div key={entry.id} className="mt-2">
+                          Version {entry.version_number}: {entry.review_status.replace(/_/g, ' ')}
+                          {entry.reviewer_name ? ` by ${entry.reviewer_name}` : ''}
+                          {' · '}{new Date(entry.reviewed_at).toLocaleString()}{entry.review_comment ? ` — ${entry.review_comment}` : ''}
+                        </div>
+                      ))}
+                      {doc.versions?.map((version) => (
+                        <div key={version.id} className="mt-2 flex items-center justify-between gap-2">
+                          <span>Previous version {version.version_number}: {version.original_filename || 'File'} · {new Date(version.replaced_at).toLocaleString()}</span>
+                          <Button size="sm" variant="link" onClick={() => downloadDocumentVersion(doc.id, version.version_number)}>Download version</Button>
+                        </div>
+                      ))}
+                      {doc.activity?.map((event) => (
+                        <div key={event.id} className="mt-2">{event.event_type.replace(/_/g, ' ')} · {new Date(event.created_at).toLocaleString()}</div>
+                      ))}
+                    </details>
                   )}
                 </CardContent>
               </Card>
@@ -3996,7 +5935,7 @@ function DocumentsTab({ api, profile, properties }) {
   );
 }
 
-function MaintenanceTab({ api, profile, properties }) {
+function MaintenanceTab({ api, profile, properties, tenancyId, tenancy }) {
   const [requests, setRequests] = useState([]);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -4006,16 +5945,34 @@ function MaintenanceTab({ api, profile, properties }) {
   const loadRequests = useCallback(async () => {
     setLoading(true);
     try {
-      const result = await api('maintenance');
+      if (profile?.role === 'tenant' && !tenancyId) {
+        setRequests([]);
+        return;
+      }
+      const path = profile?.role === 'tenant'
+        ? `maintenance?tenancy_id=${encodeURIComponent(tenancyId)}`
+        : 'maintenance';
+      const result = await api(path);
       setRequests(result.maintenance_requests || []);
     } catch (err) {
       toast.error(err.message);
     } finally {
       setLoading(false);
     }
-  }, [api]);
+  }, [api, profile?.role, tenancyId]);
 
   useEffect(() => { loadRequests(); }, [loadRequests]);
+  useEffect(() => {
+    if (profile?.role !== 'tenant') return;
+    const relatedProperty = tenancy?.property_id
+      ? properties.find((property) => property.id === tenancy.property_id)
+      : properties.find((property) => property.building_id === tenancy?.building_id);
+    setForm((current) => ({
+      ...current,
+      property_id: relatedProperty?.id || '',
+      tenancy_id: tenancy?.id || '',
+    }));
+  }, [profile?.role, properties, tenancy?.id, tenancy?.property_id, tenancy?.building_id]);
 
   async function createRequest() {
     if (!form.property_id || !form.title) {
@@ -4040,7 +5997,9 @@ function MaintenanceTab({ api, profile, properties }) {
         }),
       });
       toast.success('Maintenance request created');
-      setForm({ property_id: '', tenancy_id: '', title: '', description: '', photos: [] });
+      setForm(profile?.role === 'tenant'
+        ? { property_id: form.property_id, tenancy_id: tenancy?.id || '', title: '', description: '', photos: [] }
+        : { property_id: '', tenancy_id: '', title: '', description: '', photos: [] });
       loadRequests();
     } catch (err) {
       toast.error(err.message);
@@ -4169,21 +6128,28 @@ function MaintenanceTab({ api, profile, properties }) {
   );
 }
 
-function ReceiptsTab({ api, profile }) {
+function ReceiptsTab({ api, profile, tenancyId }) {
   const [receipts, setReceipts] = useState([]);
   const [loading, setLoading] = useState(true);
 
   const loadReceipts = useCallback(async () => {
     setLoading(true);
     try {
-      const result = await api('receipts');
+      if (profile?.role === 'tenant' && !tenancyId) {
+        setReceipts([]);
+        return;
+      }
+      const path = profile?.role === 'tenant'
+        ? `receipts?tenancy_id=${encodeURIComponent(tenancyId)}`
+        : 'receipts';
+      const result = await api(path);
       setReceipts(result.receipts || []);
     } catch (err) {
       toast.error(err.message);
     } finally {
       setLoading(false);
     }
-  }, [api]);
+  }, [api, profile?.role, tenancyId]);
 
   useEffect(() => { loadReceipts(); }, [loadReceipts]);
 

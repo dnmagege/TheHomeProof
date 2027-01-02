@@ -23,52 +23,27 @@ export default function ResetPasswordForm() {
   const [requestCooldown, setRequestCooldown] = useState(0);
   const [hasRecoveryToken, setHasRecoveryToken] = useState(false);
 
-  // Log URL and search params for debugging
   useEffect(() => {
-    if (typeof window !== 'undefined') {
-      console.log('[RESET-FORM] Current URL:', window.location.href);
-    }
-
-    const queryParams = {};
-    searchParams?.forEach((value, key) => {
-      queryParams[key] = value;
-    });
-
     const hash = typeof window !== 'undefined' ? window.location.hash : '';
     const hashParams = new URLSearchParams(hash.startsWith('#') ? hash.slice(1) : hash);
-    const hashParamsObj = {};
-    hashParams.forEach((value, key) => {
-      hashParamsObj[key] = value;
-    });
-
     const accessToken = searchParams?.get('access_token') || hashParams.get('access_token');
     const type = searchParams?.get('type') || hashParams.get('type');
     const foundRecoveryToken = !!accessToken || type === 'recovery';
-
-    console.log('[RESET-FORM] Query params:', queryParams);
-    console.log('[RESET-FORM] Hash params:', hashParamsObj);
-    console.log('[RESET-FORM] Parsed access_token:', accessToken);
-    console.log('[RESET-FORM] Parsed type:', type);
-    console.log('[RESET-FORM] hasRecoveryToken computed from query/hash:', foundRecoveryToken);
 
     setHasRecoveryToken(foundRecoveryToken);
   }, [searchParams]);
 
   useEffect(() => {
-    console.log('[RESET-FORM] hasRecoveryToken state:', hasRecoveryToken);
     if (hasRecoveryToken) {
-      console.log('[RESET-FORM] Setting mode to "update" (password reset form)');
       setMode('update');
       (async () => {
         try {
           await supabase.auth.getSessionFromUrl({ storeSession: false });
-          console.log('[RESET-FORM] Successfully loaded recovery session from URL');
         } catch (err) {
-          console.warn('[RESET-FORM] Failed to load recovery session from URL', err);
+          console.warn('Failed to load recovery session from URL');
         }
       })();
     } else {
-      console.log('[RESET-FORM] Setting mode to "request" (email entry form)');
       setMode('request');
     }
   }, [hasRecoveryToken]);

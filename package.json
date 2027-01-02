@@ -9,7 +9,22 @@
         "build": "next build",
         "start": "next start",
         "smoke": "node ./test/smoke.js",
-        "test": "npm run build && npm run smoke"
+        "test:property-hierarchy": "node --test ./test/property-hierarchy.test.mjs",
+        "test:tenancy-relationships": "node --test ./test/tenancy-relationships.test.mjs",
+        "test:dashboard-data": "node --test ./test/dashboard-data.test.mjs",
+        "test:inventory-data": "node --test ./test/inventory-data.test.mjs",
+        "test:rent-ledger": "node --test ./test/rent-ledger.test.mjs",
+        "test:rent:integration": "node --test ./test/rent-payments.integration.mjs",
+        "test:messaging:integration": "node --test ./test/messaging.integration.mjs",
+        "test:documents": "node --test ./test/document-vault.test.mjs",
+        "test:agreements": "node --test ./test/agreement-workflow.test.mjs",
+        "test:agreements:integration": "node --test ./test/agreements.integration.mjs",
+        "test:sprint9": "node --test ./test/sprint9-workflow.test.mjs",
+        "test:sprint9:integration": "node --test ./test/sprint9.integration.mjs",
+        "test:documents:integration": "node --test ./test/document-vault.integration.mjs",
+        "test:draft-tenancy:integration": "node --test ./test/draft-tenancy.integration.mjs",
+        "test:inventory:integration": "node --test ./test/inventory.integration.mjs",
+        "test": "npm run build && npm run test:property-hierarchy && npm run test:tenancy-relationships && npm run test:dashboard-data && npm run test:inventory-data && npm run test:rent-ledger && npm run test:documents && npm run test:agreements && npm run test:sprint9 && npm run smoke"
     },
     "dependencies": {
         "@hookform/resolvers": "^5.1.1",
